@@ -1,0 +1,68 @@
+namespace nalanda
+
+// User preferences, in the same `~/.config/nalanda/settings.json` the Rust desktop app uses.
+
+/// App-wide light/dark mode.
+@derive(Copy, Eq, Show)
+pub enum Appearance { System, Light, Dark }
+
+/// Colors of the reader page; `App` follows the app's.
+@derive(Copy, Eq, Show)
+pub enum ReaderTheme { App, Light, Sepia, Dark }
+
+pub const MIN_READER_FONT: f32 = 12.0
+pub const MAX_READER_FONT: f32 = 32.0
+
+@derive(Eq, Show)
+pub struct Settings {
+    appearance: Appearance = .System
+    reader_theme: ReaderTheme = .App
+    reader_font_size: f32 = 18.0
+    /// Library folder chosen in the app; `None` means the default.
+    library_dir: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SettingsJson {
+    appearance: str = "system"
+    reader_theme: str = "app"
+    reader_font_size: f32 = 18.0
+    library_dir: Option<str> = .None
+}
+
+/// Where settings are kept, or empty without a home folder.
+pub fn default_settings_path() -> str needs { std.sys.Env } {
+    let config = config_home()
+    if config.is_empty() { "" } else { "$config/nalanda/settings.json" }
+}
+
+/// Loads settings. A missing or unreadable file yields the defaults, and so does each missing or unknown value.
+pub fn Settings.load(path: str) -> Settings needs { std.sys.Fs } {
+    let .Ok(bytes) = (try read_file(path)) else { return Settings {} }
+    let .Ok(j) = (try std.json.decode_bytes<SettingsJson>(bytes)) else { return Settings {} }
+    Settings {
+        appearance: match j.appearance { "light" => .Light, "dark" => .Dark, _ => .System }
+        reader_theme: match j.reader_theme { "light" => .Light, "sepia" => .Sepia, "dark" => .Dark, _ => .App }
+        reader_font_size: std.num.max(MIN_READER_FONT, std.num.min(MAX_READER_FONT, j.reader_font_size))
+        library_dir: j.library_dir.clone()
+    }
+}
+
+pub fn Settings.save(s: Settings, path: str) needs { std.sys.Fs } fails { Error } {
+    if (try std.path.parent(path)) is .Ok(dir) { make_dirs(dir)? }
+    let j = SettingsJson {
+        appearance: match s.appearance { .System => "system", .Light => "light", .Dark => "dark" }
+        reader_theme: match s.reader_theme { .App => "app", .Light => "light", .Sepia => "sepia", .Dark => "dark" }
+        reader_font_size: s.reader_font_size
+        library_dir: s.library_dir.clone()
+    }
+    write_file(path, std.bytes.of_str(std.json.encode_pretty(j)))?
+}
+
+/// Checks that `dir` can be the library folder: an existing library, or an empty folder for a new one. This keeps
+/// Nalanda from writing its catalog into, say, the home directory.
+pub fn check_library_folder(dir: str) needs { std.sys.Fs } fails { Error } {
+    if library_exists(dir) { return }
+    let entries = std.sys.Fs.list(dir) catch { e => { fail io_error(e) } }
+    if !entries.is_empty() { fail .Io("$dir is not empty. Choose an empty folder or an existing library.") }
+}

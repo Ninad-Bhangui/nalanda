@@ -1,0 +1,623 @@
+namespace nalanda
+
+// Calibre's catalog, `metadata.db`.
+//
+// Calibre normalizes metadata into one table per field (`authors`, `tags`, `series`, ...) joined to `books` through
+// `books_*_link` tables. Formats live in `data`, where a file is `<books.path>/<data.name>.<lowercase data.format>`,
+// and a cover is always `<books.path>/cover.jpg` when `books.has_cover` is set. Tables Nalanda doesn't model (custom
+// columns, annotations, ...) are left alone.
+
+/// Sort orders offered by [[Library.list]].
+@derive(Copy, Eq, Show)
+pub enum SortBy { RecentlyAdded, Title, Author }
+
+priv fn int(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let .Some(v) = rows.cell(row, column) else { return .None }
+    match v {
+        .Text(bytes) => .Some(std.text.from_utf8_lossy(bytes))
+        _ => .None
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    let .Some(v) = rows.cell(row, column) else { return 0 }
+    v.as_i64() ?? 0
+}
+
+priv fn cell_f64(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<f64> {
+    let .Some(v) = rows.cell(row, column) else { return .None }
+    match v {
+        .Int(n) => .Some(n.to_f64())
+        .Real(x) => .Some(x)
+        _ => .None
+    }
+}
+
+fn db_error(e: bsqlite.Error) -> Error {
+    if e is .Busy { Error.Db("another program is using the library") } else { Error.Db("$e") }
+}
+
+fn exec(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec(sql) catch { e => { fail db_error(e) } }
+}
+
+fn exec_with(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec_params(sql, args) catch { e => { fail db_error(e) } }
+}
+
+fn query_with(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    db.query_params(sql, args) catch { e => { fail db_error(e) } }
+}
+
+// ----- dates ---------------------------------------------------------------------
+
+fn push_padded(mut out: str, n: u64, width: u64) {
+    for _ in std.text.decimal_len(n)..width { out.push("0") }
+    out.push_u64(n)
+}
+
+/// Parses calibre's timestamps, e.g. `2024-03-01 10:20:30.123456+00:00`; without a zone they are UTC.
+pub fn parse_timestamp(raw: str) -> Option<std.time.Timestamp> {
+    let s = raw.trim()
+    if s.len() < 19 || !s.is_char_boundary(10) || !s.is_char_boundary(11) { return .None }
+    let date: view str = s[..10]
+    let time: view str = s[11..]
+    let zoned = time.contains("+") || time.contains("-") || time.ends_with("Z")
+    let full = "${date}T${time}"
+    if !zoned { full.push("Z") }
+    (try std.time.parse_rfc3339(full)).ok()
+}
+
+/// A timestamp the way calibre writes it.
+pub fn calibre_timestamp(t: std.time.Timestamp) -> str {
+    let u = std.time.utc(t)
+    let micros: u64 = u.time.nano.to_u64() / 1000
+    let out = std.time.format_date(u.date)
+    out.push(" ")
+    for part in [u.time.hour.to_u64(), u.time.minute.to_u64(), u.time.second.to_u64()] {
+        if out.len() > 11 { out.push(":") }
+        push_padded(mut out, part, 2)
+    }
+    out.push(".")
+    push_padded(mut out, micros, 6)
+    out.push("+00:00")
+    out
+}
+
+/// Calibre's "no date" value.
+const UNDEFINED_DATE: str = "0101-01-01 00:00:00+00:00"
+
+/// The publication date as `YYYY-MM-DD`; calibre's "undefined" date (year 101) is `None`.
+fn published_date(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.len() < 10 || !s.is_char_boundary(10) { return .None }
+    let date = (try std.time.parse_date(s[..10])).ok()
+    let .Some(d) = date else { return .None }
+    let day = d
+    // Only a zone other than UTC can move the day, and only dates a timestamp can hold carry one in practice.
+    if !(s.ends_with("+00:00") || s.ends_with("Z")) {
+        if parse_timestamp(s) is .Some(t) { day = std.time.utc(t).date }
+    }
+    if day.year <= 101 { return .None }
+    .Some(std.time.format_date(day))
+}
+
+/// Stores a publication date (`YYYY`, `YYYY-MM`, `YYYY-MM-DD` or a full timestamp) at noon UTC, so it shows as the
+/// same day in every time zone. A missing month or day becomes the 15th, as in calibre.
+fn pubdate(published: Option<str>) -> str {
+    let .Some(given) = published else { return UNDEFINED_DATE }
+    let raw = given.trim()
+    let parts = raw[..raw.floor_char_boundary(std.num.min(raw.len(), 10))].clone().split("-")
+    let numbers: Vec<u64> = []
+    for p in parts {
+        numbers.push(std.text.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => { return UNDEFINED_DATE } })
+    }
+    if numbers.is_empty() || numbers.len() > 3 || numbers[0] > 9999 { return UNDEFINED_DATE }
+    let month = if numbers.len() > 1 { numbers[1] } else { 1 }
+    let day = if numbers.len() > 2 { numbers[2] } else { 15 }
+    let date = ""
+    push_padded(mut date, numbers[0], 4)
+    date.push("-")
+    push_padded(mut date, month, 2)
+    date.push("-")
+    push_padded(mut date, day, 2)
+    if (try std.time.parse_date(date)).is_err() { return UNDEFINED_DATE }
+    "$date 12:00:00+00:00"
+}
+
+// ----- names ---------------------------------------------------------------------
+
+priv fn strip_quote(s: str) -> str {
+    if s.is_empty() { return "" }
+    let c = std.text.decode_char(s, 0)
+    let quote = c.c == 39 || c.c == 34 || (c.c >= 0x2018 && c.c <= 0x201d) || c.c == 0x2032
+        || c.c == 0x2033
+    if quote { s[c.len..].clone() } else { s.clone() }
+}
+
+/// Calibre's default title sort: drops a leading quote and moves an English article to the end, so "The Hobbit"
+/// sorts as "Hobbit, The".
+pub fn title_sort(raw: str) -> str {
+    let title = strip_quote(raw.trim())
+    for article in ["a ", "the ", "an "] {
+        if title.len() > article.len() && title.ascii_lower_str().starts_with(article) {
+            let head = title[..(article.len() - 1)].clone()
+            let rest: view str = title[article.len()..]
+            return strip_quote("${rest.trim_start()}, $head").trim()
+        }
+    }
+    title.trim()
+}
+
+/// Calibre's maximum length of a path component (`PATH_LIMIT` in calibre's backend).
+const PATH_LIMIT: u64 = 100
+
+/// The ASCII spelling of one character, or `[?]`.
+priv fn ascii_spelling(c: u32) -> str {
+    if c < 128 {
+        let out = ""
+        out.push_scalar(c)
+        return out
+    }
+    let page: u64 = (c >> 8).to_u64()
+    if page >= TRANSLIT.len() { return "[?]" }
+    let entries = TRANSLIT[page].split("\t")
+    let at: u64 = (c & 255).to_u64()
+    if at >= entries.len() || entries[at] == "~~" { return "[?]" }
+    entries[at].clone()
+}
+
+/// The ASCII spelling of `s`, as the `deunicode` crate gives it: a spelling's own trailing space is dropped before
+/// another space and at the end.
+fn transliterate(s: str) -> str {
+    let parts: Vec<str> = []
+    for c in s.chars() { parts.push(ascii_spelling(c)) }
+    let out = ""
+    for i in 0..parts.len() {
+        let part: view str = parts[i]
+        let doubled = i + 1 == parts.len() || parts[i + 1].starts_with(" ")
+        if part.len() > 1 && part.ends_with(" ") && doubled {
+            out.push(part[..(part.len() - 1)])
+        } else {
+            out.push(part)
+        }
+    }
+    out
+}
+
+/// Calibre's `ascii_filename`: transliterates to ASCII and replaces characters that are invalid in file names on
+/// any OS.
+fn ascii_filename(s: str) -> str {
+    let replaced = ""
+    for b in std.bytes.of_str(transliterate(s)) {
+        let bad = b < 32 || b == 92 || b == '|' || b == '?' || b == '*' || b == '<' || b == '"' || b == ':' || b == '>'
+            || b == '+' || b == '/'
+        replaced.push_byte(if bad { '_' } else { b })
+    }
+    let name = replaced.trim()
+    if !name.is_empty() && name.trim_matches(".").is_empty() { name = "_" }
+    name = name.replace("..", "_")
+    if name.ends_with(".") || name.ends_with(" ") {
+        let cut = name[..(name.len() - 1)]
+        name = "${cut}_"
+    }
+    if name.starts_with(".") {
+        let rest = name[1..]
+        name = "_$rest"
+    }
+    name
+}
+
+/// `ascii_filename` output is ASCII, so bytes and characters agree.
+priv fn truncated(s: str, max: u64) -> str { s[..std.num.min(s.len(), max)].clone() }
+
+priv fn file_title(title: str, limit: u64) -> str {
+    let t = truncated(ascii_filename(title.trim_start()), limit).trim_end()
+    if t.is_empty() { "Unknown" } else { t }
+}
+
+priv fn first_author(m: Metadata) -> str { m.authors.get(0) ?? "Unknown" }
+
+/// Calibre's `construct_path_name`: `<Author>/<Title> (<id>)`.
+fn book_path_name(id: i64, m: Metadata) -> str {
+    let suffix = " ($id)"
+    let limit = PATH_LIMIT - suffix.len() / 2 - 2
+    let author = truncated(ascii_filename(first_author(m)), limit)
+    let end = author.rskip_bytes(author.len()) { b => b == ' ' || b == '.' }
+    author = author[..end].clone()
+    if author.is_empty() { author = "Unknown" }
+    let upper = author.ascii_upper_str()
+    let device = upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper.byte(3) >= '1'
+        && upper.byte(3) <= '9'
+    if device || upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" { author.push("w") }
+    "$author/${file_title(m.title, limit)}$suffix"
+}
+
+/// Calibre's `construct_file_name`: `<Title> - <Author>`, without the extension.
+fn format_file_name(m: Metadata, format: Format) -> str {
+    let limit = (PATH_LIMIT - std.num.max(format.key().len() + 1, 14) - 2) / 2
+    "${file_title(m.title, limit)} - ${truncated(ascii_filename(first_author(m)), limit)}"
+}
+
+/// Calibre stores ISO 639-3 codes ("eng"); ebooks usually carry BCP 47 ("en-US").
+fn language_code(language: str) -> Option<str> {
+    let code = language.trim().replace("_", "-").split("-")[0].ascii_lower_str()
+    if code.len() == 3 { return .Some(code.clone()) }
+    if code.len() != 2 { return .None }
+    for entry in LANGUAGES.split(" ") {
+        if entry.starts_with(code) { return .Some(entry[2..].clone()) }
+    }
+    .None
+}
+
+// ----- reading -------------------------------------------------------------------
+
+/// A book with the columns it is sorted by.
+priv struct Row {
+    book: Book
+    title_key: str
+    author_key: str
+    series_key: str
+    series_index: f64
+    timestamp: str
+}
+
+/// Where each loaded book sits in the result, by id.
+priv fn position(places: Map<i64, u64>, rows: bsqlite.RowSet, row: u64) -> Option<u64> {
+    places.lookup(cell_i64(rows, row, 0))
+}
+
+/// Reads one book, or all of them for `None`, with one query per linked table: bsqlite has no correlated subqueries,
+/// which the Rust app uses to read a listing in one.
+priv fn load_rows(mut db: bsqlite.Database, only: Option<i64>) -> Vec<Row> needs { std.sys.Fs } fails { Error } {
+    let args: Vec<bsqlite.OwnedVal> = []
+    let by_id = ""
+    let by_book = ""
+    let by_link = ""
+    if only is .Some(id) {
+        args.push(int(id))
+        by_id = " WHERE id = ?1"
+        by_book = " WHERE book = ?1"
+        by_link = " WHERE l.book = ?1"
+    }
+    let out: Vec<Row> = []
+    let places: Map<i64, u64> = Map.new()
+    let books = query_with(mut db, "SELECT id, title, series_index, pubdate, has_cover, timestamp, last_modified, sort, author_sort FROM books$by_id", args)?
+    for i in 0..books.len() {
+        let id = cell_i64(books, i, 0)
+        let added = cell_str(books, i, 5) ?? ""
+        let index = cell_f64(books, i, 2)
+        let published: Option<str> = .None
+        if cell_str(books, i, 3) is .Some(raw) { published = published_date(raw) }
+        let metadata = Metadata { title: cell_str(books, i, 1) ?? "", series_index: index, published }
+        places.insert(id, i)
+        out.push(Row {
+            book: Book {
+                id, metadata, has_cover: cell_i64(books, i, 4) != 0,
+                added: parse_timestamp(added) ?? std.time.Timestamp { ns: 0 },
+                modified: parse_timestamp(cell_str(books, i, 6) ?? "") ?? std.time.Timestamp { ns: 0 },
+            }
+            title_key: (cell_str(books, i, 7) ?? "").ascii_lower_str().clone()
+            author_key: (cell_str(books, i, 8) ?? "").ascii_lower_str().clone()
+            series_key: ""
+            series_index: index ?? 0.0
+            timestamp: added
+        })
+    }
+    let authors = query_with(mut db, "SELECT l.book, a.name FROM books_authors_link l JOIN authors a ON a.id = l.author$by_link ORDER BY l.id", args)?
+    for i in 0..authors.len() {
+        if position(places, authors, i) is .Some(at) { out[at].book.metadata.authors.push(cell_str(authors, i, 1) ?? "") }
+    }
+    let tags = query_with(mut db, "SELECT l.book, t.name FROM books_tags_link l JOIN tags t ON t.id = l.tag$by_link ORDER BY t.name COLLATE NOCASE", args)?
+    for i in 0..tags.len() {
+        if position(places, tags, i) is .Some(at) { out[at].book.metadata.tags.push(cell_str(tags, i, 1) ?? "") }
+    }
+    let series = query_with(mut db, "SELECT l.book, s.name, s.sort FROM books_series_link l JOIN series s ON s.id = l.series$by_link", args)?
+    for i in 0..series.len() {
+        if position(places, series, i) is .Some(at) {
+            out[at].book.metadata.series = cell_str(series, i, 1)
+            out[at].series_key = (cell_str(series, i, 2) ?? "").ascii_lower_str().clone()
+        }
+    }
+    let publishers = query_with(mut db, "SELECT l.book, p.name FROM books_publishers_link l JOIN publishers p ON p.id = l.publisher$by_link", args)?
+    for i in 0..publishers.len() {
+        if position(places, publishers, i) is .Some(at) { out[at].book.metadata.publisher = cell_str(publishers, i, 1) }
+    }
+    let languages = query_with(mut db, "SELECT l.book, g.lang_code FROM books_languages_link l JOIN languages g ON g.id = l.lang_code$by_link ORDER BY l.item_order, l.id", args)?
+    for i in 0..languages.len() {
+        if position(places, languages, i) is .Some(at) {
+            if out[at].book.metadata.language.is_none() { out[at].book.metadata.language = cell_str(languages, i, 1) }
+        }
+    }
+    let comments = query_with(mut db, "SELECT book, text FROM comments$by_book", args)?
+    for i in 0..comments.len() {
+        if position(places, comments, i) is .Some(at) { out[at].book.metadata.description = cell_str(comments, i, 1) }
+    }
+    let identifiers = query_with(mut db, "SELECT book, type, val FROM identifiers$by_book", args)?
+    for i in 0..identifiers.len() {
+        if position(places, identifiers, i) is .Some(at) {
+            out[at].book.metadata.add_identifier(cell_str(identifiers, i, 1) ?? "", cell_str(identifiers, i, 2) ?? "")
+        }
+    }
+    let data = query_with(mut db, "SELECT book, format, uncompressed_size FROM data$by_book ORDER BY format", args)?
+    for i in 0..data.len() {
+        // Formats Nalanda doesn't know (LIT, DJVU, ORIGINAL_EPUB, ...) stay hidden.
+        if Format.parse(cell_str(data, i, 1) ?? "") is .Some(format) {
+            let size = std.num.max(cell_i64(data, i, 2), 0).to_u64()
+            if position(places, data, i) is .Some(at) { out[at].book.formats.push(FormatFile { format, size }) }
+        }
+    }
+    for row in mut out {
+        if row.book.metadata.series.is_none() { row.book.metadata.series_index = .None }
+    }
+    out
+}
+
+fn load_book(mut db: bsqlite.Database, id: i64) -> Book needs { std.sys.Fs } fails { Error } {
+    let rows = load_rows(mut db, .Some(id))?
+    for row in move rows { return row.book }
+    fail .NotFound(id)
+}
+
+/// Whether every whitespace-separated term of `query` occurs in the title, an author, the series or a tag, ignoring
+/// ASCII case.
+pub fn matches(b: Book, terms: Vec<str>) -> bool {
+    for term in terms {
+        let m: view Metadata = b.metadata
+        let found = contains_fold(m.title, term) || contains_fold(m.series ?? "", term)
+        for a in m.authors { found = found || contains_fold(a, term) }
+        for t in m.tags { found = found || contains_fold(t, term) }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn contains_fold(s: str, needle: str) -> bool { (try s.find_fold_from(needle, 0)).is_ok() }
+
+pub fn search_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    for word in query.replace("\t", " ").split(" ") {
+        if !word.is_empty() { terms.push(word.clone()) }
+    }
+    terms
+}
+
+priv fn row_order(a: Row, b: Row, sort: SortBy) -> Ordering {
+    match sort {
+        .RecentlyAdded => {
+            let o = std.text.cmp(b.timestamp, a.timestamp)
+            if !(o is .Equal) { return o }
+            b.book.id.cmp(a.book.id)
+        }
+        .Title => {
+            let o = std.text.cmp(a.title_key, b.title_key)
+            if !(o is .Equal) { return o }
+            a.book.id.cmp(b.book.id)
+        }
+        .Author => {
+            let o = std.text.cmp(a.author_key, b.author_key)
+            if !(o is .Equal) { return o }
+            o = std.text.cmp(a.series_key, b.series_key)
+            if !(o is .Equal) { return o }
+            if a.series_index < b.series_index { return .Less }
+            if a.series_index > b.series_index { return .Greater }
+            a.book.id.cmp(b.book.id)
+        }
+    }
+}
+
+fn load_books(mut db: bsqlite.Database, query: str, sort: SortBy) -> Vec<Book> needs { std.sys.Fs } fails { Error } {
+    let terms = search_terms(query)
+    let rows = load_rows(mut db, .None)?
+    rows.sort_by { a, b => row_order(a, b, sort) }
+    let out: Vec<Book> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        if matches(row.book, terms) { out.push(row.book) }
+    }
+    out
+}
+
+/// The first column of the first row as text.
+priv fn query_text(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal]) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    cell_str(query_with(mut db, sql, args)?, 0, 0)
+}
+
+/// The first column of the first row as a number, or `None` without rows.
+priv fn query_int(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal]) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let rows = query_with(mut db, sql, args)?
+    if rows.is_empty() { return .None }
+    .Some(cell_i64(rows, 0, 0))
+}
+
+// ----- writing -------------------------------------------------------------------
+
+/// Calibre's triggers on `books` and `series` call SQL functions its own connection defines (`title_sort`,
+/// `uuid4`). bsqlite has no way to define functions, so a write takes these triggers out of the schema, does their
+/// work itself, and puts them back, all in one transaction: no other program ever sees the catalog without them.
+priv fn suspend_triggers(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_with(mut db, "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND (sql LIKE '%title_sort(%' OR sql LIKE '%uuid4(%')", [])?
+    let sources: Vec<str> = []
+    for i in 0..rows.len() {
+        let name = (cell_str(rows, i, 0) ?? "").replace("\"", "\"\"")
+        exec(mut db, "DROP TRIGGER \"$name\"")?
+        sources.push(cell_str(rows, i, 1) ?? "")
+    }
+    sources
+}
+
+priv fn restore_triggers(mut db: bsqlite.Database, sources: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    for sql in sources { exec(mut db, sql)? }
+}
+
+priv fn now_text() -> str needs { std.sys.Clock } { calibre_timestamp(std.sys.Clock.wall()) }
+
+/// Id of the row in `table` whose `column` is `value`, created if missing. Calibre matches these
+/// case-insensitively (`COLLATE NOCASE`).
+priv fn item_id(mut db: bsqlite.Database, table: str, column: str, raw: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let value = raw.trim()
+    if query_int(mut db, "SELECT id FROM $table WHERE $column = ?1", [txt(value)])? is .Some(id) { return id }
+    if table == "series" {
+        // What `series_insert_trg` does.
+        exec_with(mut db, "INSERT INTO series (name, sort) VALUES (?1, ?2)", [txt(value), txt(title_sort(value))])?
+    } else {
+        exec_with(mut db, "INSERT INTO $table ($column) VALUES (?1)", [txt(value)])?
+    }
+    db.last_insert_rowid()
+}
+
+priv fn filled(o: Option<str>) -> Option<str> {
+    let .Some(s) = o else { return .None }
+    if s.trim().is_empty() { return .None }
+    .Some(s.clone())
+}
+
+/// Writes every field Nalanda models: the `books` row and the linked tables. The caller sets `path`, formats and the
+/// cover.
+fn write_metadata(mut db: bsqlite.Database, id: i64, m: Metadata) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let old = query_with(mut db, "SELECT title FROM books WHERE id = ?1", [int(id)])?
+    if old.is_empty() { fail .NotFound(id) }
+
+    // Authors: reuse existing rows (and their possibly hand-edited sort), keep order.
+    exec_with(mut db, "DELETE FROM books_authors_link WHERE book = ?1", [int(id)])?
+    let author_sorts: Vec<str> = []
+    let authors = m.authors.clone()
+    if authors.is_empty() { authors.push("Unknown") }
+    for name in authors {
+        let existing = query_with(mut db, "SELECT id, sort FROM authors WHERE name = ?1", [txt(name)])?
+        let sort = cell_str(existing, 0, 1) ?? author_sort(name)
+        let author_id = cell_i64(existing, 0, 0)
+        if existing.is_empty() {
+            exec_with(mut db, "INSERT INTO authors (name, sort) VALUES (?1, ?2)", [txt(name), txt(sort)])?
+            author_id = db.last_insert_rowid()
+        }
+        exec_with(mut db, "INSERT OR IGNORE INTO books_authors_link (book, author) VALUES (?1, ?2)", [int(id), int(author_id)])?
+        author_sorts.push(sort)
+    }
+
+    let title = if m.title.trim().is_empty() { "Unknown" } else { m.title.clone() }
+    let index = if filled(m.series).is_some() { m.series_index ?? 1.0 } else { 1.0 }
+    exec_with(
+        mut db, "UPDATE books SET title = ?1, author_sort = ?2, series_index = ?3, pubdate = ?4, last_modified = ?5 WHERE id = ?6",
+        [txt(title), txt(std.text.join(author_sorts, " & ")), bsqlite.OwnedVal.Real(index), txt(pubdate(m.published)), txt(now_text()), int(id)],
+    )?
+    // What `books_update_trg` does; the title column compares without case.
+    if !(cell_str(old, 0, 0) ?? "").eq_ignore_ascii_case(title) {
+        exec_with(mut db, "UPDATE books SET sort = ?1 WHERE id = ?2", [txt(title_sort(title)), int(id)])?
+    }
+
+    exec_with(mut db, "DELETE FROM books_tags_link WHERE book = ?1", [int(id)])?
+    for tag in m.tags {
+        let tag_id = item_id(mut db, "tags", "name", tag)?
+        exec_with(mut db, "INSERT OR IGNORE INTO books_tags_link (book, tag) VALUES (?1, ?2)", [int(id), int(tag_id)])?
+    }
+
+    exec_with(mut db, "DELETE FROM books_series_link WHERE book = ?1", [int(id)])?
+    if filled(m.series) is .Some(series) {
+        let series_id = item_id(mut db, "series", "name", series)?
+        exec_with(mut db, "INSERT INTO books_series_link (book, series) VALUES (?1, ?2)", [int(id), int(series_id)])?
+    }
+
+    exec_with(mut db, "DELETE FROM books_publishers_link WHERE book = ?1", [int(id)])?
+    if filled(m.publisher) is .Some(publisher) {
+        let publisher_id = item_id(mut db, "publishers", "name", publisher)?
+        exec_with(mut db, "INSERT INTO books_publishers_link (book, publisher) VALUES (?1, ?2)", [int(id), int(publisher_id)])?
+    }
+
+    // Nalanda models one language; keep any further ones calibre has.
+    if m.language is .Some(language) {
+        if language_code(language) is .Some(code) {
+            let lang_id = item_id(mut db, "languages", "lang_code", code)?
+            exec_with(mut db, "DELETE FROM books_languages_link WHERE book = ?1 AND lang_code = ?2", [int(id), int(lang_id)])?
+            exec_with(mut db, "UPDATE books_languages_link SET item_order = item_order + 1 WHERE book = ?1", [int(id)])?
+            exec_with(mut db, "INSERT INTO books_languages_link (book, lang_code, item_order) VALUES (?1, ?2, 0)", [int(id), int(lang_id)])?
+        }
+    } else {
+        exec_with(mut db, "DELETE FROM books_languages_link WHERE book = ?1", [int(id)])?
+    }
+
+    if filled(m.description) is .Some(text) {
+        exec_with(
+        mut db, "INSERT INTO comments (book, text) VALUES (?1, ?2) ON CONFLICT(book) DO UPDATE SET text = excluded.text",
+            [int(id), txt(text)],
+        )?
+    } else {
+        exec_with(mut db, "DELETE FROM comments WHERE book = ?1", [int(id)])?
+    }
+
+    exec_with(mut db, "DELETE FROM identifiers WHERE book = ?1", [int(id)])?
+    for i in m.identifiers {
+        exec_with(mut db, "INSERT INTO identifiers (book, type, val) VALUES (?1, ?2, ?3)", [int(id), txt(i.scheme.lower()), txt(i.value)])?
+    }
+
+    remove_unused_items(mut db)?
+    mark_dirty(mut db, id)?
+}
+
+/// Deletes authors, tags, series, publishers and languages no book uses any more, as calibre does after every edit.
+fn remove_unused_items(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    exec(mut db, "DELETE FROM authors WHERE id NOT IN (SELECT author FROM books_authors_link)")?
+    exec(mut db, "DELETE FROM tags WHERE id NOT IN (SELECT tag FROM books_tags_link)")?
+    exec(mut db, "DELETE FROM series WHERE id NOT IN (SELECT series FROM books_series_link)")?
+    exec(mut db, "DELETE FROM publishers WHERE id NOT IN (SELECT publisher FROM books_publishers_link)")?
+    exec(mut db, "DELETE FROM languages WHERE id NOT IN (SELECT lang_code FROM books_languages_link)")?
+}
+
+/// Asks calibre to rewrite the book's `metadata.opf` backup the next time it runs.
+priv fn mark_dirty(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { Error } {
+    exec_with(mut db, "INSERT OR IGNORE INTO metadata_dirtied (book) VALUES (?1)", [int(id)])?
+}
+
+fn touch(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    exec_with(mut db, "UPDATE books SET last_modified = ?1 WHERE id = ?2", [txt(now_text()), int(id)])?
+    mark_dirty(mut db, id)?
+}
+
+/// Inserts a book row with its metadata and calibre's folder name; returns the id. `uuid` is what calibre's insert trigger would have made up.
+fn insert_book(mut db: bsqlite.Database, m: Metadata, uuid: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    exec_with(
+        mut db, "INSERT INTO books (title, sort, uuid, timestamp, last_modified, path, has_cover) VALUES (?1, ?2, ?3, ?4, ?4, '', 0)",
+        [txt(m.title), txt(title_sort(m.title)), txt(uuid), txt(now_text())],
+    )?
+    let id = db.last_insert_rowid()
+    write_metadata(mut db, id, m)?
+    exec_with(mut db, "UPDATE books SET path = ?1 WHERE id = ?2", [txt(book_path_name(id, m)), int(id)])?
+    id
+}
+
+/// Inserts a book that already has an id and a folder (when converting a Nalanda 0.0.1 library).
+fn insert_existing_book(mut db: bsqlite.Database, b: Book, dir: str, uuid: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    exec_with(
+        mut db, "INSERT INTO books (id, title, sort, uuid, path, has_cover) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [int(b.id), txt(b.metadata.title), txt(title_sort(b.metadata.title)), txt(uuid), txt(dir), bsqlite.OwnedVal.bool(b.has_cover)],
+    )?
+    write_metadata(mut db, b.id, b.metadata)?
+}
+
+/// Records a format stored as `<name>.<extension>`; returns the previous file name (with extension) if the format was
+/// already stored under another name.
+fn record_format(mut db: bsqlite.Database, id: i64, format: Format, name: str, size: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let previous = query_text(mut db, "SELECT name FROM data WHERE book = ?1 AND format = ?2", [int(id), txt(format.label())])?
+    exec_with(
+        mut db, "INSERT INTO data (book, format, uncompressed_size, name) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(book, format) DO UPDATE SET uncompressed_size = excluded.uncompressed_size, name = excluded.name",
+        [int(id), txt(format.label()), int(size.to_i64()), txt(name)],
+    )?
+    touch(mut db, id)?
+    let .Some(old) = previous else { return .None }
+    if old == name { return .None }
+    .Some("$old.${format.key()}")
+}
+
+/// Deletes a book's rows. Calibre's delete trigger clears the link, format and comment rows.
+fn delete_book(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { Error } {
+    exec_with(mut db, "DELETE FROM books WHERE id = ?1", [int(id)])?
+    exec_with(mut db, "DELETE FROM metadata_dirtied WHERE book = ?1", [int(id)])?
+    remove_unused_items(mut db)?
+}
+
+fn mark_cover(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    exec_with(mut db, "UPDATE books SET has_cover = 1 WHERE id = ?1", [int(id)])?
+    touch(mut db, id)?
+}

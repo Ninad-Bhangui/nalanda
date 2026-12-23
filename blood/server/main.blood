@@ -1,0 +1,47 @@
+namespace nalanda_server
+
+priv const USAGE: str = "usage: nalanda-server [--library DIR] [--bind ADDR]
+
+  --library DIR   library directory (default: $$NALANDA_LIBRARY or ~/Nalanda Library)
+  --bind ADDR     address to listen on (default: 127.0.0.1:8083)"
+
+@derive(Eq, Show)
+struct Options { library: str, bind: str = "127.0.0.1:8083" }
+
+fn parse_args(args: Vec<str>, library: str) -> Options fails { nalanda.Error } {
+    let out = Options { library: library.clone() }
+    let i = 0u64
+    while i < args.len() {
+        let name = args[i].clone()
+        if name != "--library" && name != "--bind" { fail .Io("unknown argument `$name`\n\n$USAGE") }
+        if i + 1 >= args.len() { fail .Io(USAGE) }
+        if name == "--bind" { out.bind = args[i + 1].clone() } else { out.library = args[i + 1].clone() }
+        i += 2
+    }
+    out
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { nalanda.Error } {
+    let options = parse_args(args, nalanda.default_library_dir())?
+    if options.library.is_empty() { fail .Io("set --library or $$NALANDA_LIBRARY") }
+    let lib = nalanda.Library.open(options.library, nalanda.default_backup_dir())?
+    let (srv, handle) = bind(options.bind)?
+    defer http.ServerHandle.release(move handle)
+    std.sys.Stdio.eprintln("serving ${options.library} on http://${options.bind}")
+    serve(move srv, Api.new(lib, nalanda.Converters.detect()))?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.contains("-h") || args.contains("--help") {
+        let _ = try std.sys.Stdio.write_out("$USAGE\n")
+        return 0
+    }
+    provide { std.tasks.PoolTasks } {
+        if (try run(args)) is .Err(e) {
+            std.sys.Stdio.eprintln("nalanda-server: ${e.message()}")
+            return 1
+        }
+    }
+    0
+}

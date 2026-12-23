@@ -1,0 +1,106 @@
+namespace nalanda
+
+// Format conversion. The built-in converter handles text-centric pairs (EPUB, KEPUB, HTML, TXT to EPUB, KEPUB, TXT) and
+// keeps text, headings and structure, not styling or images. Calibre's `ebook-convert`, when installed, covers the rest.
+
+/// What is available: `ebook_convert` is the path of calibre's tool, or empty.
+@derive(Eq)
+pub struct Converters { ebook_convert: str = "" }
+
+/// Finds `ebook-convert` on `PATH` or in calibre's default install locations.
+pub fn Converters.detect() -> Converters needs { std.sys.Env, std.sys.Fs } {
+    let folders = (std.sys.Env.var("PATH") ?? "").split(":")
+    folders.push("/Applications/calibre.app/Contents/MacOS")
+    folders.push("/opt/calibre")
+    for dir in folders { if !dir.is_empty() && is_file("$dir/ebook-convert") { return Converters { ebook_convert: "$dir/ebook-convert" } } }
+    Converters {}
+}
+
+priv fn built_in(from: Format, to: Format) -> bool {
+    from != to && from is .Epub | .Kepub | .Txt | .Html && to is .Epub | .Kepub | .Txt
+}
+
+pub fn Converters.supports(c: Converters, from: Format, to: Format) -> bool {
+    // ebook-convert reads everything we list, but cannot write these two.
+    built_in(from, to) || (!c.ebook_convert.is_empty() && from != to && !(to is .Cbr | .Kepub))
+}
+
+/// Target formats reachable from the book's formats.
+pub fn Converters.targets(c: Converters, b: Book) -> Vec<Format> {
+    let out: Vec<Format> = []
+    for to in FORMATS {
+        if b.has_format(to) { continue }
+        let reachable = false
+        for f in b.formats { reachable = reachable || c.supports(f.format, to) }
+        if reachable { out.push(to) }
+    }
+    out
+}
+
+/// Converts `input` into `output`, returning the converter's name.
+fn Converters.convert(c: Converters, from: Format, to: Format, input: str, output: str, m: Metadata) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    if !c.supports(from, to) {
+        let hint = if c.ebook_convert.is_empty() { " (install calibre to enable more conversions)" } else { "" }
+        fail .Unsupported("no converter available for ${from.label()} → ${to.label()}$hint")
+    }
+    if built_in(from, to) {
+        convert_built_in(from, to, input, output, m)?
+        return "Nalanda (built-in)"
+    }
+    let args: Vec<str> = [input.clone(), output.clone()]
+    if !m.title.is_empty() {
+        args.push("--title")
+        args.push(m.title.clone())
+    }
+    if !m.authors.is_empty() {
+        args.push("--authors")
+        args.push(m.authors_display())
+    }
+    run_tool(c.ebook_convert, args)?
+    "calibre ebook-convert"
+}
+
+priv fn convert_built_in(from: Format, to: Format, input: str, output: str, given: Metadata) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let from_epub = from is .Epub | .Kepub
+    // EPUB and KEPUB differ only by name here: Kobo reads plain EPUB content.
+    if from_epub && !(to is .Txt) {
+        copy_file(input, output)?
+        return
+    }
+    let doc = read_document(input)?
+    if to is .Txt {
+        write_file(output, std.bytes.of_str(doc.to_plain_text()))?
+        return
+    }
+    let m = given.clone()
+    if m.title.is_empty() { m.title = doc.title.clone() }
+    write_epub(output, m, doc.chapters, .None)?
+}
+
+/// Source formats in order of conversion quality.
+const SOURCE_PREFERENCE: [Format; 10] = [
+    Format.Epub, Format.Kepub, Format.Azw3, Format.Mobi, Format.Docx, Format.Fb2, Format.Html, Format.Rtf, Format.Txt, Format.Pdf,
+]
+
+/// Converts a library book to `to` and stores the result as a new format. Returns the name of the converter that ran.
+pub fn convert_library_book(lib: Library, c: Converters, id: i64, to: Format, from: Option<Format>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let book = lib.get(id)?
+    if book.formats.is_empty() { fail .MissingFormat { id, format: .Epub } }
+    let source = book.formats[0].format
+    if from is .Some(f) {
+        source = f
+    } else {
+        for f in SOURCE_PREFERENCE {
+            if book.has_format(f) && c.supports(f, to) {
+                source = f
+                break
+            }
+        }
+    }
+    let input = lib.format_path(id, source)?
+    let temporary = "${lib.book_path(id)?}/.converting.${to.extension()}"
+    defer discard_file(temporary)
+    let used = c.convert(source, to, input, temporary, book.metadata)?
+    lib.add_format(id, temporary, to)?
+    used
+}

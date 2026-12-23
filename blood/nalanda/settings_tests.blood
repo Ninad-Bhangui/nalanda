@@ -1,0 +1,33 @@
+namespace nalanda
+
+test "settings round-trip and tolerate partial or bad files" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/nested/settings.json"
+        assert Settings.load(path) == Settings {}
+        let custom = Settings { appearance: .Dark, reader_theme: .Sepia, reader_font_size: 22.0, library_dir: .Some("/books/Library") }
+        custom.save(path)?
+        assert Settings.load(path) == custom
+        // As the Rust app writes it, and as an older version might have.
+        write_file(path, std.bytes.of_str("{\n  \"appearance\": \"system\",\n  \"reader_theme\": \"dark\",\n  \"library_dir\": null\n}"))?
+        assert Settings.load(path) == Settings { reader_theme: .Dark }
+        write_file(path, std.bytes.of_str("not json"))?
+        assert Settings.load(path) == Settings {}
+    }
+}
+
+test "a library folder must be empty or already a library" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_dirs("${dir.path()}/empty")?
+        assert (try check_library_folder("${dir.path()}/empty")).is_ok()
+        let _ = Library.open("${dir.path()}/existing", "")?
+        assert (try check_library_folder("${dir.path()}/existing")).is_ok()
+        make_dirs("${dir.path()}/home")?
+        write_file("${dir.path()}/home/notes.txt", [])?
+        assert (try check_library_folder("${dir.path()}/home")).is_err()
+        assert (try check_library_folder("${dir.path()}/missing")).is_err()
+    }
+}

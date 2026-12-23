@@ -1,0 +1,251 @@
+namespace nalanda
+
+// A tolerant (X)HTML tokenizer for the malformed markup and undeclared entities common in real-world EPUBs, and a
+// small XML tree for the package files.
+
+/// `s` with every run of whitespace (Unicode's, so `&nbsp;` too) as one space, and none at the ends.
+fn collapse_whitespace(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) {
+            gap = true
+        } else {
+            if gap && !out.is_empty() { out.push(" ") }
+            gap = false
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Decodes character references; an unknown one stays as written.
+fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let at = 0u64
+    while at < s.len() {
+        let amp = s.find_from("&", at) ?? s.len()
+        out.push(s[at..amp])
+        if amp == s.len() { return out }
+        let end = s.skip_bytes(amp + 1) { b => std.text.is_ascii_alnum(b) || b == '#' }
+        let closed = end < s.len() && s.byte(end) == ';'
+        let decoded = decode_entity(s[(amp + 1)..end])
+        if closed && decoded.is_some() {
+            out.push(decoded ?? "")
+            at = end + 1
+        } else {
+            out.push("&")
+            at = amp + 1
+        }
+    }
+    out
+}
+
+priv fn decode_entity(name: str) -> Option<str> {
+    if !name.starts_with("#") {
+        let key = "\n&$name;"
+        let start = ENTITIES.find(key) catch { NotFound { .. } => { return .None } }
+        let from = start + key.len()
+        // A value is at least one byte long; `&NewLine;`'s own value is a line break.
+        let end = ENTITIES.find_from("\n", from + 1) ?? ENTITIES.len()
+        return .Some(ENTITIES[from..end].clone())
+    }
+    let hex = name.starts_with("#x") || name.starts_with("#X")
+    let digits = std.bytes.of_str(name[(if hex { 2 } else { 1 })..])
+    if digits.is_empty() || digits.len() > 8 { return .None }
+    let code = 0u64
+    for d in digits {
+        let v: u8 = if d >= '0' && d <= '9' { d - '0' } else if d >= 'a' && d <= 'f' { d - 'a' + 10 } else if d >= 'A' && d <= 'F' { d - 'A' + 10 } else { 255 }
+        if v >= (if hex { 16 } else { 10 }) { return .None }
+        code = code * (if hex { 16 } else { 10 }) + v.to_u64()
+    }
+    let out = ""
+    // Numeric references in the C1 range mean Windows-1252, as browsers read them.
+    if code >= 128 && code < 160 {
+        out.push_windows_1252([code.to_u8()])
+        return .Some(out)
+    }
+    let .Some(c) = std.text.Char.check(code.to_u32()) else { return .Some("\u{fffd}") }
+    if code == 0 || code > 0x10ffff { return .Some("\u{fffd}") }
+    out.push_char(c)
+    .Some(out)
+}
+
+pub struct Attr { name: str, value: str }
+
+pub enum Markup {
+    Text(str)
+    /// An opening tag; `closed` when it ends in `/>`. Names are lowercase and keep their prefix.
+    Open { name: str, attrs: Vec<Attr>, closed: bool }
+    Close(str)
+}
+
+fn attr_value(attrs: Vec<Attr>, name: str) -> Option<str> {
+    for a in attrs { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+
+/// Reads HTML front to back; `next` returns `None` at the end.
+pub struct HtmlReader {
+    src: str
+    at: u64 = 0
+    /// Set after `<script>`, `<style>` or `<title>`: everything up to the matching end tag is text.
+    raw: str = ""
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+fn HtmlReader.next(mut r: HtmlReader) -> Option<Markup> {
+    if !r.raw.is_empty() {
+        let end = r.src.find_fold_from("</${r.raw}", r.at) ?? r.src.len()
+        let text = r.src[r.at..end].clone()
+        let decode = r.raw == "title"
+        r.at = end
+        r.raw = ""
+        return .Some(.Text(if decode { decode_entities(text) } else { text }))
+    }
+    while r.at < r.src.len() {
+        let at = r.at
+        let len = r.src.len()
+        let next: u8 = if at + 1 < len { r.src.byte(at + 1) } else { 0 }
+        if r.src.byte(at) != '<' || !(std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?') {
+            let end = r.src.find_from("<", at + 1) ?? len
+            let text = r.src[at..end].clone()
+            r.at = end
+            return .Some(.Text(decode_entities(text)))
+        }
+        if r.src.matches_at(at, "<!--") {
+            let end = r.src.find_from("-->", at + 4) ?? len
+            r.at = std.num.min(end + 3, len)
+        } else if r.src.matches_at(at, "<![CDATA[") {
+            let end = r.src.find_from("]]>", at + 9) ?? len
+            let text = r.src[(at + 9)..end].clone()
+            r.at = std.num.min(end + 3, len)
+            return .Some(.Text(text))
+        } else if next == '!' || next == '?' {
+            let end = r.src.find_from(">", at) ?? len
+            r.at = std.num.min(end + 1, len)
+        } else if next == '/' {
+            let end = r.src.find_from(">", at) ?? len
+            let name_end = r.src.skip_bytes(at + 2) { b => !is_space(b) && b != '>' }
+            let name = r.src[(at + 2)..std.num.min(name_end, end)].clone()
+            r.at = std.num.min(end + 1, len)
+            return .Some(.Close(name.ascii_lower_str().clone()))
+        } else {
+            return .Some(read_open(mut r))
+        }
+    }
+    .None
+}
+
+priv fn read_open(mut r: HtmlReader) -> Markup {
+    let len = r.src.len()
+    let end = r.src.skip_bytes(r.at + 1) { b => !is_space(b) && b != '>' && b != '/' }
+    let name = r.src[(r.at + 1)..end].clone().ascii_lower_str().clone()
+    let attrs: Vec<Attr> = []
+    let closed = false
+    let at = end
+    while at < len {
+        at = r.src.skip_bytes(at) { b => is_space(b) }
+        if at >= len { break }
+        let c = r.src.byte(at)
+        if c == '>' {
+            at += 1
+            break
+        }
+        if c == '/' {
+            closed = at + 1 < len && r.src.byte(at + 1) == '>'
+            at += 1
+            continue
+        }
+        let key_end = r.src.skip_bytes(at + 1) { b => !is_space(b) && b != '=' && b != '>' && b != '/' }
+        let key = r.src[at..key_end].clone().ascii_lower_str().clone()
+        let value = ""
+        at = r.src.skip_bytes(key_end) { b => is_space(b) }
+        if at < len && r.src.byte(at) == '=' {
+            at = r.src.skip_bytes(at + 1) { b => is_space(b) }
+            let quote: u8 = if at < len { r.src.byte(at) } else { 0 }
+            if quote == '"' || quote == '\'' {
+                let stop = r.src.skip_bytes(at + 1) { b => b != quote }
+                value = decode_entities(r.src[(at + 1)..stop].clone())
+                at = std.num.min(stop + 1, len)
+            } else {
+                let stop = r.src.skip_bytes(at) { b => !is_space(b) && b != '>' }
+                value = decode_entities(r.src[at..stop].clone())
+                at = stop
+            }
+        }
+        attrs.push(Attr { name: key, value })
+    }
+    r.at = at
+    if !closed && (name == "script" || name == "style" || name == "title") { r.raw = name.clone() }
+    .Open { name, attrs, closed }
+}
+
+// ----- XML -----------------------------------------------------------------------
+
+/// An element (or, with an empty name, a run of text) in document order. `end` is the index after its last
+/// descendant, so `i + 1..end` are its descendants.
+pub struct XmlNode { name: str, text: str = "", attrs: Vec<Attr> = [], depth: u64 = 0, end: u64 = 0 }
+
+/// Parses XML into nodes named without their namespace prefix.
+fn parse_xml(src: str) -> Vec<XmlNode> fails { Error } {
+    let s = xml.Scanner.new()
+    s.push(src)
+    s.finish()
+    let out: Vec<XmlNode> = []
+    let open: Vec<u64> = []
+    let going = true
+    while going {
+        let step = s.next() catch { e => { fail Error.Malformed("XML: $e") } }
+        match step {
+            .Token { token } => {
+                let depth = open.len()
+                let i = out.len()
+                match token.kind {
+                    .Text => out.push(XmlNode { name: "", text: xml.decode(token.content(s.buffer())), depth, end: i + 1 })
+                    .Cdata => out.push(XmlNode { name: "", text: std.text.from_utf8_lossy(token.content(s.buffer())), depth, end: i + 1 })
+                    .StartTag | .EmptyTag => {
+                        let attrs: Vec<Attr> = []
+                        let it = token.attrs(s.buffer())
+                        while it.next(s.buffer()) is .Some(a) {
+                            attrs.push(Attr { name: std.text.from_utf8_lossy(a.local(s.buffer())), value: a.value(s.buffer()) })
+                        }
+                        out.push(XmlNode { name: std.text.from_utf8_lossy(token.local(s.buffer())), attrs, depth, end: i + 1 })
+                        if token.kind is .StartTag { open.push(i) }
+                    }
+                    .EndTag => {
+                        let .Some(top) = open.try_pop() else { fail .Malformed("XML: unexpected end tag") }
+                        if out[top].name != std.text.from_utf8_lossy(token.local(s.buffer())) {
+                            fail .Malformed("XML: mismatched end tag")
+                        }
+                        out[top].end = out.len()
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => { going = false }
+        }
+    }
+    if !open.is_empty() || out.is_empty() { fail .Malformed("XML: unexpected end of file") }
+    out
+}
+
+/// The first node named `name` in `from..to`.
+fn find_node(nodes: Vec<XmlNode>, name: str, from: u64, to: u64) -> Option<u64> {
+    for i in from..to { if nodes[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// All text inside node `i`, whitespace collapsed.
+fn node_text(nodes: Vec<XmlNode>, i: u64) -> str {
+    let text = ""
+    for k in i..nodes[i].end { text.push(nodes[k].text) }
+    collapse_whitespace(text)
+}
+
+/// `s` with the characters XML gives meaning to escaped.
+fn escape_xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}

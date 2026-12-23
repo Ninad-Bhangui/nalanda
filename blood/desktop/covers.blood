@@ -1,0 +1,123 @@
+namespace nalanda_desktop
+
+// Downscaled cover thumbnails for the grid and the details panel.
+//
+// Covers are often 1500×2400 or more, so a screen of them at full size would mean hundreds of megabytes of textures. A
+// worker decodes a cover at the smallest size JPEG offers above the box it is shown in, crops and resamples it, and
+// the UI thread uploads the result. The cache is bounded in decoded bytes and drops the least recently shown.
+
+/// Decoded thumbnails kept at most, in bytes of RGBA.
+const COVER_BUDGET: u64 = 100663296
+
+/// A thumbnail: which book, at how many device pixels.
+@derive(Copy, Eq, Hash)
+struct CoverKey { id: i64, w: u32, h: u32 }
+
+@derive(Copy)
+struct CoverEntry {
+    key: CoverKey
+    /// `None` until the worker is done, and for a cover that can't be read.
+    image: Option<ui.ImageId> = .None
+    used: u64
+}
+
+struct Covers {
+    entries: Vec<CoverEntry> = []
+    /// Where each key is in `entries`.
+    index: std.Map<CoverKey, u64> = std.Map.new()
+    bytes: u64 = 0
+    clock: u64 = 0
+    /// Bumped by `clear`, so a cover requested before it is not taken for a current one.
+    generation: u64 = 0
+    /// Keys to decode, and images the window can free.
+    wanted: Vec<CoverKey> = []
+    freed: Vec<ui.ImageId> = []
+}
+
+fn CoverKey.bytes(k: CoverKey) -> u64 { k.w.to_u64() * k.h.to_u64() * 4 }
+
+fn Covers.image(c: Covers, key: CoverKey) -> Option<ui.ImageId> {
+    let at = c.index.get(key) catch { std.NotFound { .. } => { return .None } }
+    c.entries[at].image
+}
+
+/// Marks `key` as on screen, asking for it when it is not cached.
+fn Covers.show(mut c: Covers, key: CoverKey) {
+    c.clock += 1
+    if (try c.index.get(key)) is .Ok(at) {
+        c.entries[at].used = c.clock
+        return
+    }
+    c.index.insert(key, c.entries.len())
+    c.entries.push(CoverEntry { key, used: c.clock })
+    c.wanted.push(key)
+    c.bytes += key.bytes()
+    while c.bytes > COVER_BUDGET && c.entries.len() > 1 {
+        let oldest = 0u64
+        for i in 1..c.entries.len() { if c.entries[i].used < c.entries[oldest].used { oldest = i } }
+        c.drop_entry(oldest)
+    }
+}
+
+priv fn Covers.drop_entry(mut c: Covers, at: u64) {
+    let gone = c.entries[at]
+    c.bytes -= gone.key.bytes()
+    if gone.image is .Some(id) { c.freed.push(id) }
+    let _ = c.index.remove(gone.key)
+    let last = c.entries.len() - 1
+    if at != last {
+        c.entries[at] = c.entries[last]
+        c.index.insert(c.entries[at].key, at)
+    }
+    c.entries.truncate(last)
+}
+
+/// Keeps an uploaded thumbnail, or frees it when nothing waits for it any more.
+fn Covers.arrived(mut c: Covers, generation: u64, key: CoverKey, image: ui.ImageId) {
+    let at = c.index.get(key) catch { std.NotFound { .. } => { c.freed.push(image); return } }
+    if generation != c.generation || c.entries[at].image is .Some(_) {
+        c.freed.push(image)
+        return
+    }
+    c.entries[at].image = .Some(image)
+}
+
+/// Forgets every thumbnail, e.g. after a change that may have replaced covers.
+fn Covers.clear(mut c: Covers) {
+    while !c.entries.is_empty() { c.drop_entry(c.entries.len() - 1) }
+    c.wanted.clear()
+    c.generation += 1
+}
+
+/// Reads and shrinks a cover to fill `w`×`h`, cropping what sticks out. Small covers are not enlarged.
+fn decode_cover(path: str, w: u32, h: u32) -> Option<image.Image> needs { std.sys.Fs } {
+    let .Ok(bytes) = (try nalanda.read_file(path)) else { return .None }
+    let caps = image.Caps.default()
+    let .Ok(header) = (try image.inspect(bytes, caps)) else { return .None }
+    // Eighths of full size JPEG can decode at.
+    let scale = 8u32
+    for s in [1u32, 2, 4] { if scale == 8 && header.w * s / 8 >= w && header.h * s / 8 >= h { scale = s } }
+    let whole = if header.format is .Jpeg {
+        let .Ok(img) = (try image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale })) else { return .None }
+        img
+    } else {
+        let .Ok(img) = (try image.decode(bytes, caps)) else { return .None }
+        img
+    }
+    let cropped = crop_to(whole, w, h)
+    if cropped.w <= w || cropped.h <= h { return .Some(cropped) }
+    (try image.resample(cropped, w, h, .Bilinear)).ok()
+}
+
+/// The largest centred part of `img` with the proportions `w`:`h`.
+fn crop_to(img: image.Image, w: u32, h: u32) -> image.Image {
+    let (iw, ih) = (img.w.to_u64(), img.h.to_u64())
+    let wide = iw * h.to_u64() > ih * w.to_u64()
+    let cw = if wide { std.num.max(1, ih * w.to_u64() / h.to_u64()) } else { iw }
+    let ch = if wide { ih } else { std.num.max(1, iw * h.to_u64() / w.to_u64()) }
+    if cw == iw && ch == ih { return img.clone() }
+    let (x, y) = ((iw - cw) / 2, (ih - ch) / 2)
+    let pixels: Vec<u8> = Vec.with_capacity(cw * ch * 4)
+    for r in y..(y + ch) { pixels.push_bytes(img.pixels[((r * iw + x) * 4)..((r * iw + x + cw) * 4)]) }
+    image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels }
+}

@@ -1,0 +1,150 @@
+namespace nalanda_desktop
+
+// Colors, and the small controls that need the library's own colors: `ui.kit` has a fixed neutral palette.
+
+@derive(Copy)
+struct Palette {
+    dark: bool
+    bg: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    accent: ui.Color
+    /// Toolbars; covers and selection; the current chapter; the sidebar.
+    bar: ui.Color
+    raised: ui.Color
+    current: ui.Color
+    deep: ui.Color
+    border: ui.Color
+    hover: ui.Color
+    pressed: ui.Color
+    ok: ui.Color
+    danger: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// Paper and ink in light mode; a quiet warm-black reading room after dark.
+fn Palette.of(dark: bool) -> Palette {
+    let bg = if dark { rgb(0x1c1c1b) } else { rgb(0xf9f6ef) }
+    let text = if dark { rgb(0xf1eee6) } else { rgb(0x302e2a) }
+    Palette {
+        dark, bg, text
+        muted: ui.Color.mix_srgb(bg, text, 0.62)
+        accent: if dark { rgb(0xdca779) } else { rgb(0xa75435) }
+        bar: ui.Color.mix_srgb(bg, text, 0.03), raised: ui.Color.mix_srgb(bg, text, 0.07), current: ui.Color.mix_srgb(bg, text, 0.12)
+        deep: if dark { rgb(0x151514) } else { rgb(0xf1ede3) }
+        border: ui.Color.mix_srgb(bg, text, 0.14), hover: ui.Color.mix_srgb(bg, text, 0.05), pressed: ui.Color.mix_srgb(bg, text, 0.10)
+        ok: if dark { rgb(0x7ccd8e) } else { rgb(0x206b38) }
+        danger: if dark { rgb(0xfb9890) } else { rgb(0xa3352f) }
+    }
+}
+
+/// The kit's nearest theme, for its dialog and segments.
+fn Palette.kit(p: Palette) -> ui.tokens.Theme { if p.dark { .Dark } else { .Light } }
+
+/// Colors of the reader page.
+@derive(Copy)
+struct PageColors { bg: ui.Color, text: ui.Color, muted: ui.Color, border: ui.Color, code: ui.Color }
+
+fn PageColors.of(theme: nalanda.ReaderTheme, p: Palette) -> PageColors {
+    match theme {
+        .App => PageColors { bg: p.bg, text: p.text, muted: p.muted, border: p.border, code: p.raised }
+        .Light => PageColors { bg: rgb(0xffffff), text: rgb(0x1f1f1f), muted: rgb(0x6b6b6b), border: rgb(0xdddddd), code: rgb(0xf2f2f2) }
+        .Sepia => PageColors { bg: rgb(0xf4ecd8), text: rgb(0x5b4636), muted: rgb(0x8a7360), border: rgb(0xd9c9a8), code: rgb(0xebe0c6) }
+        .Dark => PageColors { bg: rgb(0x161616), text: rgb(0xd0ccc4), muted: rgb(0x8f8a82), border: rgb(0x34322f), code: rgb(0x24231f) }
+    }
+}
+
+// ----- text ----------------------------------------------------------------------
+
+fn ink(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+/// Text that wraps to the width it is given. The renderer draws at most 64 lines of one text, so long ones are split.
+fn prose(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) {
+    if text.len() <= PROSE_CHUNK && !text.contains("\n") {
+        v.text_box(key, text, .Fill, .Hug, style)
+        return
+    }
+    v.col(key, ui.Box { h: .Hug }) { mut v =>
+        let n = 0u64
+        for part in split_prose(text) {
+            v.text_box("part$n", part, .Fill, .Hug, style)
+            n += 1
+        }
+    }
+}
+
+const PROSE_CHUNK: u64 = 2400
+
+/// Lines of `text`, those over [[PROSE_CHUNK]] bytes broken at a space. Nothing but those spaces is left out.
+fn split_prose(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let from = 0u64
+        while line.len() - from > PROSE_CHUNK {
+            let limit = line.floor_char_boundary(from + PROSE_CHUNK)
+            let head = line[from..limit].clone()
+            let space = head.rfind(" ") ?? 0
+            if space == 0 {
+                out.push(head)
+                from = limit
+            } else {
+                out.push(head[..space].clone())
+                from += space + 1
+            }
+        }
+        // An empty text would take no room.
+        out.push(if from == line.len() { " " } else { line[from..].clone() })
+    }
+    out
+}
+
+/// One line, cut with an ellipsis.
+fn line(mut v: ui.View<Msg>, key: str, text: str, h: f32, style: ui.StyleId) { v.text_box(key, text, .Fill, .Fixed(h), style) }
+
+/// A 1 pt separator across the container's other axis.
+fn rule_h(mut v: ui.View<Msg>, key: str, p: Palette) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) }) }
+fn rule_v(mut v: ui.View<Msg>, key: str, p: Palette) { v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) }) }
+
+// ----- controls ------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum Look { Strong, Plain, Outline, Quiet, Danger }
+
+fn push_button(mut v: ui.View<Msg>, key: str, label: str, look: Look, enabled: bool, p: Palette, move msg: Msg) {
+    let (bg, fg, edge) = match look {
+        .Strong => (p.text, p.bg, p.text)
+        .Plain => (p.raised, p.text, p.border)
+        .Outline => (p.bg, p.text, p.border)
+        .Quiet => (ui.Color.clear(), p.text, ui.Color.clear())
+        .Danger => (ui.Color.mix_srgb(p.bg, p.danger, 0.12), p.danger, ui.Color.mix_srgb(p.bg, p.danger, 0.35))
+    }
+    let over = if look == .Quiet { p.bg } else { bg }
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: .Some(fg), bg: .Some(bg)
+        hover_bg: .Some(ui.Color.mix_srgb(over, if look == .Strong { p.bg } else { p.text }, 0.09))
+        pressed_bg: .Some(ui.Color.mix_srgb(over, if look == .Strong { p.bg } else { p.text }, 0.17))
+        border_w: 1.0, border: .Some(edge), radius: 6.0, pad: ui.Insets.xy(10.0, 4.0)
+        opacity: if enabled { 1.0 } else { 0.45 }
+        focus_for: v.scope_id().child(key)
+    })
+    if enabled {
+        v.button_box(key, label, .Hug, .Fixed(28.0), style, move msg)
+    } else {
+        let still = v.style(ui.Style { hover_bg: .None, pressed_bg: .None, ..v.lookup_style(style) })
+        v.text_box(key, label, .Hug, .Fixed(28.0), still)
+        v.describe(ui.DISABLED, "")
+    }
+}
+
+/// A single-line field. `ui` draws the label of an empty field inside it, so `hint` stands in for it there.
+fn text_input(mut v: ui.View<Msg>, key: str, label: str, value: str, hint: str, w: ui.Sizing, p: Palette, send: |move str| -> Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if value.is_empty() { p.muted } else { p.text }), caret_ink: .Some(p.text)
+        bg: .Some(if p.dark { p.deep } else { rgb(0xfffdf8) })
+        border_w: 1.0, border: .Some(p.border), radius: 6.0, pad: ui.Insets.xy(9.0, 5.0), focus_for: v.scope_id().child(key)
+    })
+    v.field(key, if value.is_empty() { hint } else { label }, value, ui.FieldSpec { w, h: .Fixed(30.0), style }) { move text => send(move text) }
+}

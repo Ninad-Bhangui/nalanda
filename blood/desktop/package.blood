@@ -1,0 +1,15 @@
+Package {
+    name: "nalanda_desktop"
+    entry: "nalanda_desktop.main"
+    deps: [
+        Dep { name: "nalanda", source: .Path { path: "../nalanda" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "nalanda_server", source: .Path { path: "../server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Path { path: "../vendor/ui" }, allow_ffi: true }
+        Dep { name: "ui.app", source: .Path { path: "../vendor/ui/app" }, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Path { path: "../vendor/ui/tokens" } }
+    ]
+    // `ui.WindowHost` can't be shared between tasks; workers wake the window through this one symbol of it.
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+}

@@ -172,6 +172,13 @@ scrolling the same distance (7 paired runs). Rune used about 10 MB more RSS at s
 20 MB more after scrolling. See [`crates/nalanda-desktop/README.md`](crates/nalanda-desktop/README.md)
 for methodology and reproducible scripts.
 
+## Nalanda in Blood
+
+[`blood/`](blood/README.md) holds a second implementation, written entirely in
+[Blood](https://blood-lang.org/) with its own UI library. It is not in the released packages. In a
+benchmark without a GPU it launched in 217 ms against Rune's 309 ms and used about 20% less memory;
+scrolling cost both the same.
+
 ## CI and releases
 
 GitHub Actions runs **CI** on branch pushes and pull requests. It tests every

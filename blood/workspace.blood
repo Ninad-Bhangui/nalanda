@@ -1,0 +1,9 @@
+Workspace {
+    members: ["nalanda", "server", "desktop", "vendor/bsqlite", "vendor/abi", "vendor/ui", "vendor/ui/app", "vendor/ui/authority", "vendor/ui/doc", "vendor/ui/handoff", "vendor/ui/render_plan", "vendor/ui/tokens"]
+    toolchain: "0.0.19"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

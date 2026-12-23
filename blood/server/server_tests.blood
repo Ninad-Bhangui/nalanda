@@ -1,0 +1,110 @@
+namespace nalanda_server
+
+priv const BOUNDARY: str = "XBOUNDARYX"
+
+priv fn upload_body(name: str, data: str) -> str {
+    "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n\r\n--$BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: application/octet-stream\r\n\r\n$data\r\n--$BOUNDARY--\r\n"
+}
+
+/// Runs every route in place: `http.call_exchange` has no workers.
+priv layer Inline(api: Api): http.Exchange needs { Needs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(if meta.route_id != http.NO_ROUTE { answer(api, meta.route_id, req) } else { http.Response.status(meta.match_status) })
+    }
+}
+
+priv fn call(api: Api, req: http.TestReq) -> http.TestRes needs { Needs } {
+    provide { Inline(api) } { http.call_exchange(req, http.Config { max_body: MAX_BODY }) }
+}
+
+priv fn send_book(api: Api, name: str, data: str) -> http.TestRes needs { Needs } {
+    call(api, http.TestReq.post("/api/books").header("Content-Type", "multipart/form-data; boundary=$BOUNDARY").body_text(upload_body(name, data)))
+}
+
+priv fn json_req(move req: http.TestReq, body: str) -> http.TestReq {
+    http.TestReq.body_text(http.TestReq.header(move req, "Content-Type", "application/json"), body)
+}
+
+test "upload, convert, download, update and delete" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let lib = nalanda.Library.open("${dir.path()}/lib", "")?
+        let api = Api { lib, converters: nalanda.Converters {}, temp: dir.path() }
+
+        let sent = send_book(api, "Ada Writer - Night Notes.txt", "Chapter 1\n\nDark.")
+        assert sent.status == 201
+        let book: BookJson = sent.json()?
+        assert book.metadata.title == "Night Notes" && book.metadata.authors == ["Ada Writer"]
+        let id = book.id
+
+        let converted = call(api, json_req(http.TestReq.post("/api/books/$id/convert"), "{\"to\":\"epub\"}"))
+        assert converted.status == 200
+        let names: Vec<str> = []
+        for f in converted.json<BookJson>()?.formats { names.push(f.format.clone()) }
+        assert names.contains("epub") && names.contains("txt")
+
+        let file = call(api, http.TestReq.get("/api/books/$id/formats/epub"))
+        assert file.status == 200
+        assert file.header("Content-Type") == Option.Some("application/epub+zip")
+        assert (file.header("Content-Disposition") ?? "").contains("Night Notes - Ada Writer.epub")
+        assert (file.header("Content-Disposition") ?? "").contains("filename*=UTF-8''Night%20Notes%20-%20Ada%20Writer.epub")
+        std.sys.Fs.write("${dir.path()}/dl.epub", file.body)?
+        let doc = nalanda.read_document("${dir.path()}/dl.epub")?
+        assert doc.chapters[0].blocks[1] == nalanda.Block.Paragraph("Dark.")
+
+        // Unsupported conversions, unknown ids and bad requests are client errors.
+        assert call(api, json_req(http.TestReq.post("/api/books/$id/convert"), "{\"to\":\"pdf\"}")).status == 422
+        assert call(api, json_req(http.TestReq.post("/api/books/$id/convert"), "{")).status == 422
+        assert call(api, http.TestReq.get("/api/books/999")).status == 404
+        assert call(api, http.TestReq.get("/api/books/x")).status == 400
+        assert call(api, http.TestReq.get("/api/books/$id/cover")).status == 404
+        assert call(api, http.TestReq.get("/api/books/$id/formats/mobi")).status == 404
+        assert call(api, http.TestReq.get("/nowhere")).status == 404
+
+        let changed = "{\"title\":\"Night Notes\",\"authors\":[\"Ada Writer\"],\"tags\":[\"Noir & Co\"],\"identifiers\":{\"isbn\":\"123\"},\"series\":null}"
+        let patched = call(api, json_req(http.TestReq.patch("/api/books/$id"), changed))
+        assert patched.status == 200 && patched.json<BookJson>()?.metadata.identifiers.get("isbn")? == "123"
+        assert call(api, http.TestReq.get("/api/books?q=noir%20%26&sort=title")).json<Vec<BookJson>>()?.len() == 1
+        assert call(api, http.TestReq.get("/api/books?q=nothing")).json<Vec<BookJson>>()?.len() == 0
+
+        let feed = call(api, http.TestReq.get("/opds"))
+        assert feed.status == 200 && (feed.header("Content-Type") ?? "").starts_with("application/atom+xml")
+        let xml = feed.body_text()?
+        assert xml.contains("<title>Night Notes</title>") && xml.contains("href=\"/opds?q={searchTerms}\"")
+        assert xml.contains("href=\"/api/books/$id/formats/epub\" type=\"application/epub+zip\"")
+
+        assert call(api, http.TestReq.delete("/api/books/$id")).status == 204
+        assert call(api, http.TestReq.get("/api/books")).body_text()? == "[]"
+    }
+}
+
+test "uploads need an ebook name" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let lib = nalanda.Library.open("${dir.path()}/lib", "")?
+        let api = Api { lib, converters: nalanda.Converters {}, temp: dir.path() }
+        assert send_book(api, "../../evil.sh", "x").status == 400
+        assert call(api, http.TestReq.post("/api/books").body_text("x")).status == 400
+        // Only the last component of a sent path is used.
+        assert send_book(api, "../../Moby Dick.txt", "Call me Ishmael.").status == 201
+    }
+}
+
+test "a form's file field is found byte for byte" {
+    assert multipart_boundary("multipart/form-data; charset=utf-8; boundary=\"a;b\"") == Option.Some("a;b")
+    assert multipart_boundary("text/plain; boundary=x").is_none()
+    let body = "--b\r\ncontent-disposition: form-data; name=file; filename=\"a\\\"b.txt\"\r\n\r\n\r\n-bx\r\n\r\n--b--"
+    let part = file_part(body, "b") ?? FilePart { file_name: "", from: 0, to: 0 }
+    assert part.file_name == "a\"b.txt" && body[part.from..part.to] == "\r\n-bx\r\n"
+    assert file_part("--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ncut off", "b").is_none()
+}
+
+test "arguments" {
+    assert parse_args(["--bind", "0.0.0.0:1", "--library", "/x"], "/y")? == Options { library: "/x", bind: "0.0.0.0:1" }
+    assert parse_args([], "/y")? == Options { library: "/y" }
+    assert (try parse_args(["--bind"], "")).is_err()
+    assert (try parse_args(["--port", "1"], "")).is_err()
+}

@@ -1,0 +1,540 @@
+namespace nalanda_desktop
+
+// App state and everything that changes it. The views only read this and send messages.
+
+const SIDEBAR_W: f32 = 220.0
+const DETAILS_W: f32 = 340.0
+const TOOLBAR_H: f32 = 48.0
+const STATUS_H: f32 = 26.0
+const SHELF_H: f32 = 52.0
+const CARD_W: f32 = 152.0
+const CARD_PAD: f32 = 6.0
+const COVER_W: f32 = 140.0
+const COVER_H: f32 = 210.0
+const LARGE_COVER_W: f32 = 200.0
+const LARGE_COVER_H: f32 = 300.0
+const GRID_GAP: f32 = 16.0
+/// Cover, title (two 18 pt lines), author line, gaps and the row's bottom gap.
+const GRID_ROW_H: f32 = 298.0
+
+const DOUBLE_CLICK_NS: u64 = 400000000
+
+enum Screen { Library, Device(str), Reading }
+
+/// What the user has to answer before anything else.
+enum Prompt {
+    None
+    RemoveBook { id: i64, title: str }
+    DeleteFromDevice { device: nalanda.KoboDevice, book: nalanda.DeviceBook }
+    AddBooks(str)
+    SwitchLibrary(str)
+}
+
+struct Status { text: str, error: bool }
+
+struct Reader { doc: nalanda.Document = nalanda.Document {}, chapter: u64 = 0 }
+
+@derive(Copy, Eq)
+enum Field { Title, Authors, Series, Number, Tags, Publisher, Published, Language, Isbn, Description }
+
+/// The metadata editor: which book it is open for, and its fields as typed.
+struct Editor {
+    book: Option<i64> = .None
+    title: str = ""
+    authors: str = ""
+    series: str = ""
+    number: str = ""
+    tags: str = ""
+    publisher: str = ""
+    published: str = ""
+    language: str = ""
+    isbn: str = ""
+    description: str = ""
+}
+
+struct App {
+    lib: nalanda.Library
+    converters: nalanda.Converters
+    settings: nalanda.Settings
+    settings_path: str
+    window: ui.WindowInfo = ui.WindowInfo { w: 1280.0, h: 820.0 }
+    books: Vec<nalanda.Book> = []
+    sort: nalanda.SortBy = .RecentlyAdded
+    search: str = ""
+    selected: Option<i64> = .None
+    /// When `selected` was last clicked: a second click soon after opens the book.
+    clicked_ns: u64 = 0
+    /// The grid's rows of `columns` books, and where it is scrolled.
+    rows: ui.VList = ui.VList.from(0, 0, [], [], 0.0, 0.0)
+    columns: u64 = 1
+    screen: Screen = .Library
+    reader: Reader = Reader {}
+    editor: Editor = Editor {}
+    prompt: Prompt = .None
+    devices: Vec<Connected> = []
+    /// Loose identities of everything on connected devices, and in the library.
+    device_keys: Set<str> = Set.new()
+    status: Option<Status> = .None
+    busy: Option<str> = .None
+    /// `http://…` while the content server runs.
+    server_url: str = ""
+    covers: Covers = Covers {}
+    /// Left for the main loop, which owns the workers and the server.
+    jobs: Vec<Job> = []
+    serve: bool = false
+    restart_server: bool = false
+}
+
+pub enum Msg {
+    Resized(ui.WindowInfo)
+    /// A worker reported; the main loop picks the results up.
+    Woken
+    Search(str)
+    Sort(nalanda.SortBy)
+    Theme(nalanda.Appearance)
+    PageTheme(nalanda.ReaderTheme)
+    Font(f32)
+    ToggleServer
+    AskAdd
+    AskLibrary
+    PromptText(str)
+    Accept
+    Dismiss
+    ShowLibrary
+    ShowDevice(str)
+    RefreshDevice(str)
+    AskDelete { mount: str, index: u64 }
+    Scroll(f32)
+    Select(i64)
+    Read(i64)
+    Remove(i64)
+    Convert { id: i64, to: nalanda.Format }
+    SendTo { id: i64, mount: str }
+    Edit(i64)
+    Type { field: Field, text: str }
+    SaveEdit
+    CancelEdit
+    Chapter(u64)
+}
+
+bundle Disk = { std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+fn update(mut s: App, move msg: Msg) needs { Disk } {
+    match move msg {
+        .Woken => {}
+        .Resized(info) => {
+            s.window = info
+            s.lay_out_rows()
+        }
+        .Search(text) => {
+            s.search = text
+            s.reload_from_top()
+        }
+        .Sort(by) => {
+            s.sort = by
+            s.reload_from_top()
+        }
+        .Theme(a) => {
+            s.settings.appearance = a
+            s.save_settings()
+        }
+        .PageTheme(t) => {
+            s.settings.reader_theme = t
+            s.save_settings()
+        }
+        .Font(delta) => {
+            let size = s.settings.reader_font_size + delta
+            s.settings.reader_font_size = std.num.max(nalanda.MIN_READER_FONT, std.num.min(nalanda.MAX_READER_FONT, size))
+            s.save_settings()
+        }
+        .ToggleServer => s.serve = !s.serve
+        .AskAdd => s.prompt = .AddBooks("")
+        .AskLibrary => s.prompt = .SwitchLibrary("")
+        .PromptText(text) => {
+            if s.prompt is .AddBooks(_) { s.prompt = .AddBooks(text) } else if s.prompt is .SwitchLibrary(_) { s.prompt = .SwitchLibrary(text) }
+        }
+        .Dismiss => s.prompt = .None
+        .Accept => s.accept()
+        .ShowLibrary => s.screen = .Library
+        .ShowDevice(mount) => s.screen = .Device(mount)
+        .RefreshDevice(mount) => s.refresh_device(mount)
+        .AskDelete { mount, index } => {
+            if s.find_device(mount) is .Some(c) && index < c.books.len() {
+                s.prompt = .DeleteFromDevice { device: c.device.clone(), book: c.books[index].clone() }
+            }
+        }
+        .Scroll(dy) => { let _ = s.rows.scroll_by(dy) }
+        .Select(id) => {
+            let now = std.sys.Clock.now()
+            let again = s.selected == Option.Some(id) && now - s.clicked_ns < DOUBLE_CLICK_NS
+            if s.selected != Option.Some(id) { s.editor = Editor {} }
+            s.selected = .Some(id)
+            s.clicked_ns = now
+            if again { s.open_reader(id) }
+        }
+        .Read(id) => s.open_reader(id)
+        .Remove(id) => { if s.find_book(id) is .Some(b) { s.prompt = .RemoveBook { id, title: b.metadata.title.clone() } } }
+        .Convert { id, to } => s.start("Converting to ${to.label()}…", .Convert { id, to })
+        .SendTo { id, mount } => {
+            if s.find_device(mount) is .Some(c) && s.find_book(id) is .Some(b) {
+                s.start("Sending to ${c.device.display_name()}…", .Send { device: c.device, book: b })
+            }
+        }
+        .Edit(id) => { if s.find_book(id) is .Some(b) { s.editor = Editor.of(b) } }
+        .Type { field, text } => s.editor.set(field, text)
+        .SaveEdit => s.save_editor()
+        .CancelEdit => s.editor = Editor {}
+        .Chapter(ix) => { if ix < s.reader.doc.chapters.len() { s.reader.chapter = ix } }
+    }
+}
+
+// ----- state ---------------------------------------------------------------------
+
+/// Whether to draw dark. Linux gives `ui` no way to ask for the system's preference, so "system" is light.
+fn App.dark(s: App) -> bool { s.settings.appearance is .Dark }
+
+fn App.info(mut s: App, text: str) { s.status = .Some(Status { text: text.clone(), error: false }) }
+fn App.error(mut s: App, text: str) { s.status = .Some(Status { text: text.clone(), error: true }) }
+
+fn App.find_book(s: App, id: i64) -> Option<nalanda.Book> {
+    for b in s.books { if b.id == id { return .Some(b.clone()) } }
+    .None
+}
+
+fn App.find_device(s: App, mount: str) -> Option<Connected> {
+    for c in s.devices { if c.device.mount == mount { return .Some(Connected { device: c.device.clone(), books: c.books.clone() }) } }
+    .None
+}
+
+priv fn App.save_settings(mut s: App) needs { Disk } {
+    if s.settings_path.is_empty() { return }
+    if (try s.settings.save(s.settings_path)) is .Err(e) { s.error("Could not save settings: ${e.message()}") }
+}
+
+/// Reads the listing again, keeping the scroll position and, if it is still listed, the selection.
+fn App.reload(mut s: App) needs { Disk } {
+    match (try s.lib.list(s.search, s.sort)) {
+        .Ok(books) => s.books = books
+        .Err(e) => s.error("Could not read library: ${e.message()}")
+    }
+    if s.selected is .Some(id) && s.find_book(id).is_none() { s.selected = .None }
+    s.lay_out_rows()
+}
+
+/// For a listing of other books, or in another order.
+priv fn App.reload_from_top(mut s: App) needs { Disk } {
+    let _ = s.rows.scroll_to(0)
+    s.reload()
+}
+
+priv fn App.lay_out_rows(mut s: App) {
+    let width = s.window.w - SIDEBAR_W - DETAILS_W
+    let height = s.window.h - TOOLBAR_H - SHELF_H - STATUS_H
+    let fit = (width - GRID_GAP) / (CARD_W + GRID_GAP)
+    let before = s.rows.offset()
+    s.columns = if fit < 1.0 { 1 } else { fit.to_u64() }
+    let count = (s.books.len() + s.columns - 1) / s.columns
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0..count {
+        heights.push(ui.engine.units(GRID_ROW_H))
+        heads.push(false)
+    }
+    s.rows = ui.VList.from(count, 0, heights, heads, height, GRID_ROW_H)
+    let _ = s.rows.scroll_to(before)
+}
+
+/// Asks for the covers on screen that are not cached.
+fn App.want_covers(mut s: App) {
+    if s.screen is .Library {
+        let at = s.rows.shown()
+        for i in (at.first * s.columns)..std.num.min(at.end * s.columns, s.books.len()) {
+            if s.books[i].has_cover { s.covers.show(s.cover_key(s.books[i].id, COVER_W, COVER_H)) }
+        }
+        if s.selected is .Some(id) && s.find_book(id) is .Some(b) && b.has_cover {
+            s.covers.show(s.cover_key(id, LARGE_COVER_W, LARGE_COVER_H))
+        }
+    }
+}
+
+/// The thumbnail that fills a box of `w`×`h` points at the window's scale: sharp, and far smaller than the full cover.
+fn App.cover_key(s: App, id: i64, w: f32, h: f32) -> CoverKey {
+    CoverKey { id, w: std.f32.ceil(w * s.window.scale).to_u32(), h: std.f32.ceil(h * s.window.scale).to_u32() }
+}
+
+/// Queues `job` and shows `label` until it reports back. The controls that start jobs are off while one runs.
+priv fn App.start(mut s: App, label: str, move job: Job) {
+    if s.busy.is_some() { return }
+    s.busy = .Some(label.clone())
+    s.jobs.push(move job)
+}
+
+fn App.import(mut s: App, paths: Vec<str>) { s.start("Adding ${paths.len()} item(s)…", .Import(paths.clone())) }
+
+priv fn App.refresh_device(mut s: App, mount: str) {
+    if s.find_device(mount) is .Some(c) { s.start("Reading device…", .ReadDevice(c.device)) }
+}
+
+priv fn App.accept(mut s: App) needs { Disk } {
+    // Nothing typed yet: keep asking.
+    if s.prompt is .AddBooks(path) && path.trim().is_empty() { return }
+    if s.prompt is .SwitchLibrary(path) && path.trim().is_empty() { return }
+    match std.mem.replace(mut s.prompt, .None) {
+        .None => {}
+        .AddBooks(path) => { s.import([expand_home(path, s.home())]) }
+        .SwitchLibrary(path) => { s.switch_library(expand_home(path, s.home())) }
+        .DeleteFromDevice { device, book } => s.start("Deleting from device…", .DeleteOnDevice { device, book })
+        .RemoveBook { id, .. } => {
+            match (try s.lib.remove_book(id)) {
+                .Ok(_) => s.info("Removed book from library")
+                .Err(e) => s.error("Remove failed: ${e.message()}")
+            }
+            s.editor = Editor {}
+            s.reload()
+        }
+    }
+}
+
+/// The home folder, from where the settings are.
+priv fn App.home(s: App) -> str {
+    let at = s.settings_path.find("/.config/") ?? 0
+    s.settings_path[..at].clone()
+}
+
+/// A typed path as the file system wants it: trimmed, unquoted, `~` expanded, without a final slash.
+fn expand_home(typed: str, home: str) -> str {
+    let path = typed.trim()
+    if path.len() > 1 && path.starts_with("'") && path.ends_with("'") { path = path[1..(path.len() - 1)].clone() }
+    if path.starts_with("file://") { path = path[7..].clone() }
+    if !home.is_empty() && (path == "~" || path.starts_with("~/")) { path = "$home${path[1..]}" }
+    if path.len() > 1 && path.ends_with("/") { path = path[..(path.len() - 1)].clone() }
+    path
+}
+
+/// Opens the library in `dir` (creating it if the folder is empty) and remembers it for the next launch. A running
+/// content server moves along.
+priv fn App.switch_library(mut s: App, dir: str) needs { Disk } {
+    if s.busy.is_some() || dir == s.lib.root { return }
+    if (try nalanda.check_library_folder(dir)) is .Err(e) {
+        s.error(e.message())
+        return
+    }
+    match (try nalanda.Library.open(dir, s.lib.backup_dir)) {
+        .Err(e) => s.error("Could not open library $dir: ${e.message()}")
+        .Ok(lib) => {
+            s.lib = lib
+            s.selected = .None
+            s.editor = Editor {}
+            s.screen = .Library
+            s.info("Switched to library $dir")
+            s.covers.clear()
+            s.reload_from_top()
+            s.restart_server = s.serve
+            s.settings.library_dir = .Some(dir.clone())
+            s.save_settings()
+        }
+    }
+}
+
+priv fn App.open_reader(mut s: App, id: i64) needs { Disk } {
+    let .Some(book) = s.find_book(id) else { return }
+    let .Some(format) = book.reading_format() else {
+        s.error("No readable format. Convert to EPUB first.")
+        return
+    }
+    match (try s.lib.format_path(id, format)) {
+        .Ok(path) => s.start("Opening book…", .Open { path, title: book.metadata.title.clone() })
+        .Err(e) => s.error(e.message())
+    }
+}
+
+/// Applies what a worker reported.
+fn App.finish(mut s: App, move done: Done) needs { Disk } {
+    match move done {
+        .Cover { .. } => {}
+        .ServerStopped(why) => {
+            s.server_url = ""
+            if !why.is_empty() { s.error("Content server: $why") }
+        }
+        .Devices(found) => s.set_devices(move found)
+        .Imported { added, failed } => {
+            s.busy = .None
+            s.covers.clear()
+            if !added.is_empty() { s.selected = .Some(added[added.len() - 1]) }
+            s.reload()
+            if failed.is_empty() {
+                s.info("Added ${added.len()} book(s)")
+            } else {
+                s.error("Added ${added.len()}, failed ${failed.len()}: ${std.text.join(failed, "; ")}")
+            }
+        }
+        .Converted { to, result } => {
+            s.busy = .None
+            match result {
+                .Ok(with) => s.info("Converted to ${to.label()} with $with")
+                .Err(e) => s.error("Conversion failed: ${e.message()}")
+            }
+            s.reload()
+        }
+        .Sent { mount, converted, result } => {
+            s.busy = .None
+            match result {
+                .Ok(place) => {
+                    let note = if converted { " (converted to EPUB)" } else { "" }
+                    s.info("Sent to device$note: $place. Eject the device to let it index the book.")
+                    s.reload()
+                }
+                .Err(e) => s.error("Send failed: ${e.message()}")
+            }
+            s.refresh_device(mount)
+        }
+        .Deleted { mount, title, result } => {
+            s.busy = .None
+            match result {
+                .Ok(_) => s.info("Deleted “$title” from device")
+                .Err(e) => s.error("Delete failed: ${e.message()}")
+            }
+            s.refresh_device(mount)
+        }
+        .DeviceRead { mount, result } => {
+            s.busy = .None
+            match result {
+                .Ok(books) => {
+                    for c in mut s.devices { if c.device.mount == mount { c.books = books.clone() } }
+                    s.index_devices()
+                }
+                .Err(e) => s.error("Could not read device: ${e.message()}")
+            }
+        }
+        .Opened(result) => {
+            s.busy = .None
+            match result {
+                .Ok(doc) => {
+                    s.reader = Reader { doc }
+                    s.screen = .Reading
+                }
+                .Err(e) => s.error("Could not open book: ${e.message()}")
+            }
+        }
+    }
+}
+
+priv fn App.set_devices(mut s: App, move found: Vec<Connected>) {
+    for c in found {
+        if s.find_device(c.device.mount).is_none() { s.info("Connected: ${c.device.display_name()} at ${c.device.mount}") }
+    }
+    s.devices = found
+    if s.screen is .Device(mount) && s.find_device(mount).is_none() {
+        s.screen = .Library
+        s.info("Device disconnected")
+    }
+    s.index_devices()
+}
+
+priv fn App.index_devices(mut s: App) {
+    s.device_keys = Set.new()
+    for c in s.devices { for b in c.books { let _ = s.device_keys.insert(book_key(b.title, b.authors)) } }
+}
+
+// ----- metadata editor -----------------------------------------------------------
+
+/// Stands for a line break in the description field, which is a single line.
+const BREAK: str = "↵"
+
+fn Editor.of(b: nalanda.Book) -> Editor {
+    let m = b.metadata
+    Editor {
+        book: .Some(b.id), title: m.title.clone(), authors: std.text.join(m.authors, " & "), series: (m.series ?? "").clone()
+        number: if m.series_index is .Some(n) { number_text(n) } else { "" }
+        tags: std.text.join(m.tags, ", "), publisher: (m.publisher ?? "").clone(), published: (m.published ?? "").clone(), language: (m.language ?? "").clone()
+        isbn: (m.identifier("isbn") ?? "").clone(), description: one_line(m.description ?? "")
+    }
+}
+
+fn one_line(text: str) -> str { text.replace("\r\n", "\n").replace("\n", BREAK) }
+
+/// 1 for 1.0, 2.5 for 2.5.
+fn number_text(n: f64) -> str {
+    let s = "$n"
+    if s.ends_with(".0") { s[..(s.len() - 2)].clone() } else { s }
+}
+
+fn Editor.set(mut e: Editor, field: Field, text: str) {
+    let value = text.clone()
+    match field {
+        .Title => e.title = value
+        .Authors => e.authors = value
+        .Series => e.series = value
+        .Number => e.number = value
+        .Tags => e.tags = value
+        .Publisher => e.publisher = value
+        .Published => e.published = value
+        .Language => e.language = value
+        .Isbn => e.isbn = value
+        .Description => e.description = value
+    }
+}
+
+priv fn optional(s: str) -> Option<str> { if s.trim().is_empty() { .None } else { .Some(s.trim()) } }
+
+priv fn parts(s: str, separator: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.split(separator) { if !p.trim().is_empty() { out.push(p.trim()) } }
+    out
+}
+
+/// The book's metadata as edited.
+fn Editor.metadata(e: Editor, before: nalanda.Metadata) -> nalanda.Metadata {
+    let m = nalanda.Metadata {
+        title: e.title.trim(), authors: parts(e.authors, "&"), series: optional(e.series)
+        series_index: (try std.num.parse_f64(e.number.trim())).ok(), publisher: optional(e.publisher), language: optional(e.language)
+        published: optional(e.published), tags: parts(e.tags, ",")
+        // Left alone, a description keeps its line endings exactly.
+        description: if e.description == one_line(before.description ?? "") { before.description.clone() } else { optional(e.description.replace(BREAK, "\n")) }
+    }
+    for i in before.identifiers { if i.scheme != "isbn" { m.add_identifier(i.scheme, i.value) } }
+    if optional(e.isbn) is .Some(isbn) { m.add_identifier("isbn", isbn) }
+    m
+}
+
+priv fn App.save_editor(mut s: App) needs { Disk } {
+    let .Some(id) = s.editor.book else { return }
+    let .Some(book) = s.find_book(id) else { return }
+    let m = s.editor.metadata(book.metadata)
+    if m.title.is_empty() {
+        s.error("Title cannot be empty")
+        return
+    }
+    match (try s.lib.update_metadata(id, m)) {
+        .Ok(_) => {
+            s.editor = Editor {}
+            s.info("Metadata saved")
+        }
+        .Err(e) => s.error("Save failed: ${e.message()}")
+    }
+    s.reload()
+}
+
+// ----- words ---------------------------------------------------------------------
+
+/// Loose identity used to match library books with device books.
+fn book_key(title: str, authors: str) -> str {
+    let out = ""
+    for part in [title.clone(), authors.clone()] {
+        for c in part.lower().chars() { if std.text.is_alphanumeric(c) { out.push_char(c) } }
+        out.push("|")
+    }
+    out
+}
+
+fn human_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let size = bytes.to_f64() / 1024.0
+    let unit = 0u64
+    while size >= 1024.0 && unit < 2 {
+        size /= 1024.0
+        unit += 1
+    }
+    let tenths = (size * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10} ${["KB", "MB", "GB"][unit]}"
+}

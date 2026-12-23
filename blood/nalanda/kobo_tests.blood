@@ -1,0 +1,55 @@
+namespace nalanda
+
+/// A fake mounted Kobo with the subset of the real schema Nalanda touches.
+priv fn fake_kobo(mount: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    make_dirs("$mount/.kobo")?
+    make_dirs("$mount/Austen")?
+    write_file("$mount/.kobo/version", std.bytes.of_str("N4181C1234567,4.1.15,4.38.21908,4.1.15,4.1.15,00000000-0000-0000-0000-000000000388\n"))?
+    write_file("$mount/Austen/Emma - Jane Austen.epub", std.bytes.of_str("epub"))?
+    let db = open_catalog("$mount/.kobo/KoboReader.sqlite", true)?
+    defer bsqlite.Database.close(move db)
+    exec(mut db, """
+        CREATE TABLE content (ContentID TEXT, ContentType INTEGER, BookID TEXT, Title TEXT, Attribution TEXT, ___PercentRead REAL, ReadStatus INTEGER, DateLastRead TEXT);
+        CREATE TABLE ShelfContent (ShelfName TEXT, ContentId TEXT);
+        INSERT INTO content VALUES ('file:///mnt/onboard/Austen/Emma - Jane Austen.epub', 6, NULL, 'Emma', 'Jane Austen', 42.0, 1, '2026-01-01');
+        INSERT INTO content VALUES ('file:///mnt/onboard/Austen/Emma - Jane Austen.epub#(0)chapter1.xhtml', 9, 'file:///mnt/onboard/Austen/Emma - Jane Austen.epub', 'Ch1', NULL, NULL, NULL, NULL);
+        INSERT INTO content VALUES ('3fa2b1c0-store-book', 6, NULL, 'Store Book', 'Someone', 100.0, 2, NULL);
+        INSERT INTO ShelfContent VALUES ('Classics', 'file:///mnt/onboard/Austen/Emma - Jane Austen.epub');
+        """)?
+}
+
+test "mount points parse" {
+    let mounts = "proc /proc proc rw 0 0\n/dev/sda1 / ext4 rw 0 0\n/dev/sdb /media/me/KOBOeReader vfat rw 0 0\n/dev/sdc /media/me/My\\040Kobo vfat rw 0 0\ntmpfs /run tmpfs rw 0 0\n"
+    assert parse_mounts(mounts) == ["/", "/media/me/KOBOeReader", "/media/me/My Kobo"]
+}
+
+test "a Kobo lists indexed, store and waiting books, and deletes only sideloaded ones" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mount = "${dir.path()}/kobo"
+        assert (try KoboDevice.open(mount)).is_err()
+        fake_kobo(mount)?
+        let device = KoboDevice.open(mount)?
+        assert device.firmware == "4.38.21908" && device.display_name() == "Kobo eReader (388)"
+
+        write_file("${dir.path()}/p.epub", std.bytes.of_str("data"))?
+        let sent = device.send_book("${dir.path()}/p.epub", Metadata { title: "Persuasion: A Novel", authors: ["Jane Austen"] })?
+        assert sent == "$mount/Jane Austen/Persuasion_ A Novel - Jane Austen.epub"
+
+        let books = device.books()?
+        assert books.len() == 3
+        assert books[0].title == "Emma" && books[0].status is .Reading && books[0].percent_read == 42.0
+        assert books[0].path == "$mount/Austen/Emma - Jane Austen.epub"
+        assert books[1].title == "Store Book" && books[1].path.is_empty() && books[1].status is .Finished
+        assert books[2] == DeviceBook { path: sent, title: "Persuasion_ A Novel", authors: "Jane Austen" }
+
+        assert (try device.delete_book(books[1])).is_err()
+        device.delete_book(books[0])?
+        assert !std.sys.Fs.exists("$mount/Austen")?
+        let db = open_catalog(device.catalog_file(), false)?
+        defer bsqlite.Database.close(move db)
+        assert query_int(mut db, "SELECT count(*) FROM content", [])? == Option.Some(1)
+        assert query_int(mut db, "SELECT count(*) FROM ShelfContent", [])? == Option.Some(0)
+    }
+}

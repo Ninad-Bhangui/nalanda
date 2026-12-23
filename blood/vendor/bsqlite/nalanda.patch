@@ -1,0 +1,129 @@
+diff --git a/pkg/bsqlite/write/trigger/parse.blood b/pkg/bsqlite/write/trigger/parse.blood
+index 615ce6d..3d41edc 100644
+--- a/pkg/bsqlite/write/trigger/parse.blood
++++ b/pkg/bsqlite/write/trigger/parse.blood
+@@ -197,23 +197,18 @@ priv enum TriggerVerb { Select, Insert, Update, Delete, Raise }
+ @derive(Copy)
+ priv enum RaiseKind { Ignore, Fail, Abort, Rollback }
+ @derive(Copy)
+-priv struct RaiseGuard { priv condition: ExprId, priv otherwise: Option<ExprId> }
++priv struct RaiseEffect { priv kind: RaiseKind, priv message: Option<ExprId> }
+ @derive(Copy)
+-priv struct RaiseSpec { priv kind: RaiseKind, priv message: Option<ExprId>, priv guard: Option<RaiseGuard> }
++priv struct RaiseArm { priv condition: ExprId, priv effect: RaiseEffect }
++/// `RAISE(..)` alone has no arms. `CASE WHEN c THEN RAISE(..) .. END` has one arm
++/// per WHEN, tried in order, and `effect` repeats the first.
++priv struct RaiseSpec { priv effect: RaiseEffect, priv arms: Vec<RaiseArm>, priv otherwise: Option<ExprId> }
+ priv struct TriggerSyntax {
+     priv verb: TriggerVerb, priv table: str = "", priv fields: Vec<str> = [], priv mode: Option<ConflictPolicy> = .None,
+     priv arena: Query, priv action: Option<RaiseSpec> = .None,
+ }
+ 
+-priv fn raise_syntax(mut p: Parser) -> TriggerSyntax fails { Error } {
+-    let q = empty_query()
+-    p.expect("SELECT")?
+-    let predicate_id: Option<ExprId> = .None
+-    if p.consume("CASE") {
+-        p.expect("WHEN")?
+-        predicate_id = .Some(parse_expr(mut p, mut q, 0)?)
+-        p.expect("THEN")?
+-    }
++priv fn raise_effect(mut p: Parser, mut q: Query) -> RaiseEffect fails { Error } {
+     p.expect("RAISE")?
+     p.expect_punct('(')?
+     let message: Option<ExprId> = .None
+@@ -226,17 +221,32 @@ priv fn raise_syntax(mut p: Parser) -> TriggerSyntax fails { Error } {
+         effect
+     }
+     p.expect_punct(')')?
+-    let guard: Option<RaiseGuard> = if predicate_id is .Some(condition) {
+-        let otherwise: Option<ExprId> = .None
++    RaiseEffect { kind, message }
++}
++
++priv fn raise_syntax(mut p: Parser) -> TriggerSyntax fails { Error } {
++    let q = empty_query()
++    p.expect("SELECT")?
++    let arms: Vec<RaiseArm> = []
++    let otherwise: Option<ExprId> = .None
++    let effect = if p.consume("CASE") {
++        p.expect("WHEN")?
++        loop {
++            let condition = parse_expr(mut p, mut q, 0)?
++            p.expect("THEN")?
++            let effect = raise_effect(mut p, mut q)?
++            arms.push(RaiseArm { condition, effect })
++            if !p.consume("WHEN") { break }
++        }
+         if p.consume("ELSE") { otherwise = .Some(parse_expr(mut p, mut q, 0)?) }
+         p.expect("END")?
+-        .Some(RaiseGuard { condition, otherwise })
+-    } else { .None }
++        arms[0].effect
++    } else { raise_effect(mut p, mut q)? }
+     if p.consume("FROM") {
+         // The first result invokes RAISE. Project its message (or a dummy
+         // value for IGNORE) so the read engine binds and filters local rows.
+-        if guard is .Some(_) { fail .Unsupported }
+-        let expr = if message is .Some(e) { e } else { push_node(mut q, .Lit(.Int(1))) }
++        if arms.len() != 0 { fail .Unsupported }
++        let expr = if effect.message is .Some(e) { e } else { push_node(mut q, .Lit(.Int(1))) }
+         q.cols.push(ProjCol { expr, alias: .None, is_star: false })
+         q.projected = q.exprs.len()
+         parse_sources(mut p, mut q)?
+@@ -250,7 +260,7 @@ priv fn raise_syntax(mut p: Parser) -> TriggerSyntax fails { Error } {
+         if q.sources.len() != 0 { fail .Unsupported }
+         trigger_check_subqueries(q.subqueries.view_of(), 0)?
+     }
+-    let action = RaiseSpec { kind, message, guard }
++    let action = RaiseSpec { effect, arms: move arms, otherwise }
+     TriggerSyntax { verb: .Raise, arena: q, action: .Some(action) }
+ }
+ 
+diff --git a/pkg/bsqlite/write/trigger/run.blood b/pkg/bsqlite/write/trigger/run.blood
+index 93f86dd..3ce5ac5 100644
+--- a/pkg/bsqlite/write/trigger/run.blood
++++ b/pkg/bsqlite/write/trigger/run.blood
+@@ -319,20 +319,24 @@ priv fn trigger_raise(mut p: Pager, cat: Catalog, owner: Table, event: EventFram
+         let sink = Output.memory()
+         let _ = run_query(mut p, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
+         if rel.rows.len() == 0 { return .Continue }
+-        if spec.kind is .Ignore { return .Raise(.Ignore) }
+-        return raise_message(spec.kind, std.mem.replace(mut rel.rows[0].vals[0], .Null))
++        if spec.effect.kind is .Ignore { return .Raise(.Ignore) }
++        return raise_message(spec.effect.kind, std.mem.replace(mut rel.rows[0].vals[0], .Null))
+     }
+     let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+     let row = RowView { table: tab, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql: live_sql(p) }
+     if q.filter is .Some(e) && !trigger_predicate(mut p, cat, owner, event, q, hash_key, e, row)? { return .Continue }
+-    let selected = spec.message
+-    let raising = true
+-    if spec.guard is .Some(guard) && !trigger_predicate(mut p, cat, owner, event, q, hash_key, guard.condition, row)? {
+-        // A trigger discards SELECT results, but a chosen ELSE can still fail.
+-        selected = guard.otherwise
+-        raising = false
++    let effect = spec.effect
++    let raising = spec.arms.len() == 0
++    for arm in spec.arms {
++        if trigger_predicate(mut p, cat, owner, event, q, hash_key, arm.condition, row)? {
++            effect = arm.effect
++            raising = true
++            break
++        }
+     }
+-    if raising && spec.kind is .Ignore { return .Raise(.Ignore) }
++    // A trigger discards SELECT results, but a chosen ELSE can still fail.
++    let selected = if raising { effect.message } else { spec.otherwise }
++    if raising && effect.kind is .Ignore { return .Raise(.Ignore) }
+     let .Some(e) = selected else {
+         if raising { fail .Corrupt }
+         return .Continue
+@@ -341,7 +345,7 @@ priv fn trigger_raise(mut p: Pager, cat: Catalog, owner: Table, event: EventFram
+     let tmp = std.bytes.Bytes.new()
+     let v = eval_expr(q, row, e, mut tmp)?
+     if !raising { return .Continue }
+-    raise_message(spec.kind, owned_of(v, row.buf(q, tmp)))
++    raise_message(effect.kind, owned_of(v, row.buf(q, tmp)))
+ }
+ 
+ priv fn raise_message(kind: RaiseKind, move raw: OwnedVal) -> TriggerFlow {

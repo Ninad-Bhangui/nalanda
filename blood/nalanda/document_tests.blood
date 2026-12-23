@@ -1,0 +1,51 @@
+namespace nalanda
+
+test "plain text splits into paragraphs and chapters" {
+    let chapters = chapters_from_text("Preface text\nwrapped.\r\n\r\nChapter 1\n\nIt begins.\n\n\n\nCHAPTER II\n\nMore.")
+    assert chapters.len() == 3
+    assert chapters[0].blocks == [Block.Paragraph("Preface text wrapped.")]
+    assert chapters[1].title == Option.Some("Chapter 1")
+    assert chapters[1].blocks[1] == Block.Paragraph("It begins.")
+    assert chapters[2].title == Option.Some("CHAPTER II")
+}
+
+test "a file splits at its table of contents anchors" {
+    let html = """
+        <html><body>
+        <p>Front matter</p>
+        <div id="c1"><h2>One</h2><p>a</p></div>
+        <p>still one</p>
+        <h2 id="c2">Two</h2><p>b</p>
+        <p id="unlisted">not a split</p>
+        </body></html>
+        """
+    let anchors: Vec<Anchor> = [Anchor { id: "c1", title: "Chapter 1" }, Anchor { id: "c2", title: "Chapter 2" }]
+    let chapters = chapters_from_html(html, .Some("Start"), anchors)
+    assert chapters.len() == 3
+    assert chapters[0] == Chapter { title: .Some("Start"), blocks: [.Paragraph("Front matter")] }
+    assert chapters[1].title == Option.Some("Chapter 1") && chapters[1].blocks.len() == 3
+    assert chapters[1].blocks[2] == Block.Paragraph("still one")
+    assert chapters[2].title == Option.Some("Chapter 2") && chapters[2].blocks.len() == 3
+    // An anchor at the very top leaves no empty leading chapter.
+    let top = chapters_from_html("<h1 id=\"c1\">X</h1>", .None, anchors)
+    assert top.len() == 1 && top[0].title == Option.Some("Chapter 1")
+}
+
+test "common markup becomes blocks" {
+    let html = "<?xml version=\"1.0\"?><html><head><title>Ch 1</title>\n<style>p{}</style></head><body>\n<h2>Chapter <em>One</em></h2>\n<p>It was a   <b>dark</b>\n   night&nbsp;and&mdash;cold.</p>\n<div>Loose text<p>nested para</p>tail</div>\n<blockquote><p>Quoted</p></blockquote>\n<hr/>\n<pre>  code\n  block</pre>\n<p>line<br/>break</p>\n</body></html>"
+    let c = chapter_from_html(html)
+    assert c.title == Option.Some("Ch 1")
+    let expected: Vec<Block> = [
+        .Heading { level: 2, text: "Chapter One" }, .Paragraph("It was a dark night and\u{2014}cold."), .Paragraph("Loose text"),
+        .Paragraph("nested para"), .Paragraph("tail"), .Quote("Quoted"), .Separator, .Preformatted("  code\n  block"),
+        .Paragraph("line\nbreak"),
+    ]
+    assert c.blocks == expected
+}
+
+test "malformed markup still reads" {
+    // Unclosed paragraphs and list items, a stray end tag, unknown and bare ampersands, skipped scripts and an empty anchor.
+    let c = chapter_from_html("<head><link rel=x><p>One<p>Two & &bogus; &#8217;&#x41;</b><ul><li>a<li>b</ul><script>if (a<b) {}</script><a id='x'/>end<svg><p>no</p></svg><nav>no</nav>")
+    let expected: Vec<Block> = [.Paragraph("One"), .Paragraph("Two & &bogus; \u{2019}A"), .Paragraph("a"), .Paragraph("b"), .Paragraph("end")]
+    assert c.blocks == expected
+}

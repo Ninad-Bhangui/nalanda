@@ -1,0 +1,22 @@
+namespace bsqlite
+
+test "trigger CASE picks the first matching RAISE arm" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE TABLE b(id INTEGER PRIMARY KEY);
+            CREATE TABLE l(a INT, b INT); INSERT INTO a VALUES(1); INSERT INTO b VALUES(1);
+            CREATE TRIGGER t BEFORE INSERT ON l BEGIN SELECT CASE
+                WHEN (SELECT id FROM a WHERE id=NEW.a) IS NULL THEN RAISE(ABORT, 'no a')
+                WHEN (SELECT id FROM b WHERE id=NEW.b) IS NULL THEN RAISE(IGNORE)
+            END; END;")?
+        let _ = db.exec("INSERT INTO l VALUES(1, 1)")?
+        // First arm aborts, even though the second one matches too.
+        assert (try db.exec("INSERT INTO l VALUES(9, 9)")) is .Err(.Constraint)
+        // Only the second arm matches: its own effect (IGNORE), not the first arm's.
+        let _ = db.exec("INSERT INTO l VALUES(1, 9)")?
+        let rows = db.query("SELECT count(*), max(b) FROM l")?
+        assert rows.cell(0, 0) is .Some(n) && n.as_i64() == .Some(1)
+        assert rows.cell(0, 1) is .Some(m) && m.as_i64() == .Some(1)
+    }
+}

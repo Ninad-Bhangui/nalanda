@@ -1,0 +1,516 @@
+namespace nalanda_desktop
+
+// The window: library grid, book details, metadata editor, devices and reader.
+
+fn view(s: App, mut v: ui.View<Msg>) {
+    let p = Palette.of(s.dark())
+    let page = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("window", ui.Box { style: page, w: .Fill, h: .Fill }) { mut v =>
+        v.col("app", ui.Box.fill()) { mut v =>
+            match s.screen {
+                .Reading => reader_view(s, mut v, p)
+                .Library => {
+                    toolbar(s, mut v, p)
+                    v.row("body", ui.Box.fill()) { mut v =>
+                        sidebar(s, mut v, p)
+                        grid(s, mut v, p)
+                        details(s, mut v, p)
+                    }
+                }
+                .Device(mount) => {
+                    toolbar(s, mut v, p)
+                    v.row("body", ui.Box.fill()) { mut v =>
+                        sidebar(s, mut v, p)
+                        device_view(s, mut v, p, mount)
+                    }
+                }
+            }
+            status_bar(s, mut v, p)
+        }
+        prompt(s, mut v, p)
+    }
+}
+
+// ----- toolbar and sidebar -------------------------------------------------------
+
+const SORTS: [nalanda.SortBy; 3] = [nalanda.SortBy.RecentlyAdded, nalanda.SortBy.Title, nalanda.SortBy.Author]
+const APPEARANCES: [nalanda.Appearance; 3] = [nalanda.Appearance.System, nalanda.Appearance.Light, nalanda.Appearance.Dark]
+const READER_THEMES: [nalanda.ReaderTheme; 4] = [
+    nalanda.ReaderTheme.App, nalanda.ReaderTheme.Light, nalanda.ReaderTheme.Sepia, nalanda.ReaderTheme.Dark,
+]
+
+/// A bar across the window with a rule below it.
+fn bar(mut v: ui.View<Msg>, key: str, p: Palette, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(p.bar), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { style, h: .Fixed(TOOLBAR_H - 1.0), gap: 8.0, align: .Center }) { mut v => body(mut v) }
+    rule_h(mut v, "$key-rule", p)
+}
+
+/// A short one-line text as wide as its words.
+fn label(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let style = ink(mut v, 12.0, ui.FACE_REGULAR, color)
+    v.text_box(key, text, .Hug, .Hug, style)
+}
+
+fn toolbar(s: App, mut v: ui.View<Msg>, p: Palette) {
+    bar(mut v, "toolbar", p) { mut v =>
+        push_button(mut v, "add", "Add books…", .Strong, s.busy.is_none(), p, .AskAdd)
+        text_input(mut v, "search", "Search", s.search, "Search title, author, series, tags…", .Fixed(320.0), p) { move text => .Search(text) }
+        label(mut v, "sort-label", "Sort", p.muted)
+        let sort = match s.sort { .RecentlyAdded => 0u64, .Title => 1, .Author => 2 }
+        ui.kit.segments(mut v, "sort", ["Recent", "Title", "Author"], sort, 186.0, p.kit()) { i => .Sort(SORTS[i]) }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        label(mut v, "theme-label", "Theme", p.muted)
+        let theme = match s.settings.appearance { .System => 0u64, .Light => 1, .Dark => 2 }
+        ui.kit.segments(mut v, "theme", ["Auto", "Light", "Dark"], theme, 156.0, p.kit()) { i => .Theme(APPEARANCES[i]) }
+        if s.server_url.is_empty() {
+            push_button(mut v, "serve", "Start server", .Quiet, !s.serve, p, .ToggleServer)
+        } else {
+            label(mut v, "serving", "● ${s.server_url}", p.ok)
+            push_button(mut v, "stop", "Stop", .Quiet, true, p, .ToggleServer)
+        }
+    }
+}
+
+fn sidebar_item(mut v: ui.View<Msg>, key: str, title: str, sub: str, active: bool, p: Palette, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if active { p.raised } else { p.deep }), hover_bg: .Some(if active { p.current } else { p.hover })
+        pressed_bg: .Some(p.pressed), radius: 6.0, pad: ui.Insets.xy(8.0, 8.0)
+    })
+    v.row(key, ui.Box { style, gap: 9.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        let mark = v.style(ui.Style { bg: .Some(if active { p.accent } else { ui.Color.clear() }), radius: 1.5 })
+        v.rect("mark", ui.Box { style: mark, w: .Fixed(3.0), h: .Fixed(32.0) })
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            let name = ink(mut v, 13.0, ui.FACE_MEDIUM, if active { p.accent } else { p.text })
+            line(mut v, "title", title, 17.0, name)
+            let small = ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+            line(mut v, "sub", sub, 15.0, small)
+        }
+    }
+}
+
+fn section(mut v: ui.View<Msg>, text: str, p: Palette) {
+    let style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.muted), pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 4.0 } })
+    v.text_box(text, text, .Fill, .Hug, style)
+}
+
+fn sidebar(s: App, mut v: ui.View<Msg>, p: Palette) {
+    let style = v.style(ui.Style { bg: .Some(p.deep), pad: ui.Insets.all(8.0) })
+    v.col("sidebar", ui.Box { style, w: .Fixed(SIDEBAR_W - 1.0), h: .Fill, gap: 4.0 }) { mut v =>
+        let inset = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 14.0, right: 12.0, bottom: 20.0 } })
+        v.col("brand", ui.Box { style: inset, gap: 2.0 }) { mut v =>
+            let name = ink(mut v, 19.0, ui.FACE_BOLD, p.text)
+            line(mut v, "name", "NALANDA", 24.0, name)
+            let small = ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+            line(mut v, "motto", "A home for your books", 15.0, small)
+        }
+        section(mut v, "LIBRARY", p)
+        sidebar_item(mut v, "all", "All books", "${s.books.len()} books", s.screen is .Library, p, .ShowLibrary)
+        section(mut v, "DEVICES", p)
+        let side = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets.xy(12.0, 0.0) })
+        if s.devices.is_empty() { v.text_box("no-device", "No device connected. Plug in a Kobo over USB.", .Fill, .Hug, side) }
+        for c in s.devices {
+            let mount = c.device.mount.clone()
+            let active = if s.screen is .Device(m) { m == mount } else { false }
+            sidebar_item(mut v, "device-$mount", c.device.display_name(), "${c.books.len()} books · fw ${c.device.firmware}", active, p, .ShowDevice(mount))
+        }
+        v.spacer("gap", .Fixed(1.0), .Fill)
+        v.text_box("where", "Library: ${s.lib.root}", .Fill, .Hug, side)
+        push_button(mut v, "switch", "Change library…", .Quiet, s.busy.is_none(), p, .AskLibrary)
+        let calibre = !s.converters.ebook_convert.is_empty()
+        v.text_box("converters", if calibre { "Converters: built-in + calibre" } else { "Converters: built-in (install calibre for more)" }, .Fill, .Hug, side)
+    }
+    rule_v(mut v, "sidebar-rule", p)
+}
+
+// ----- library grid --------------------------------------------------------------
+
+fn grid(s: App, mut v: ui.View<Msg>, p: Palette) {
+    if s.books.is_empty() {
+        let (title, message) = if s.search.is_empty() {
+            ("A shelf waiting for stories", "Add books with the button above.")
+        } else {
+            ("No books found", "Try another title, author, series, or tag.")
+        }
+        v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            let star = ink(mut v, 30.0, ui.FACE_REGULAR, p.accent)
+            v.text_box("star", "✦", .Hug, .Hug, star)
+            let head = ink(mut v, 17.0, ui.FACE_BOLD, p.text)
+            v.text_box("title", title, .Hug, .Hug, head)
+            let small = ink(mut v, 13.0, ui.FACE_REGULAR, p.muted)
+            v.text_box("message", message, .Hug, .Hug, small)
+        }
+        return
+    }
+    v.col("grid", ui.Box.fill()) { mut v =>
+        let shelf = v.style(ui.Style { pad: ui.Insets { left: GRID_GAP + CARD_PAD, top: 18.0, right: GRID_GAP + CARD_PAD, bottom: 12.0 } })
+        v.row("shelf", ui.Box { style: shelf, h: .Fixed(SHELF_H), align: .Center }) { mut v =>
+            let head = ink(mut v, 17.0, ui.FACE_BOLD, p.text)
+            line(mut v, "title", "Your library", 22.0, head)
+            label(mut v, "count", "${s.books.len()} titles", p.muted)
+        }
+        // Only the rows near the viewport are built, so scrolling costs the same for ten books or ten thousand.
+        let at = s.rows.shown()
+        v.list("rows", ui.Box.fill(), at) { mut v =>
+            for r in at.first..at.end {
+                let from = r * s.columns
+                let inset = v.style(ui.Style { pad: ui.Insets { left: GRID_GAP, top: 0.0, right: 0.0, bottom: GRID_GAP } })
+                v.row_ix(r, ui.Box { style: inset, h: .Fixed(GRID_ROW_H), gap: GRID_GAP }) { mut v =>
+                    for i in from..std.num.min(from + s.columns, s.books.len()) { card(s, mut v, p, s.books[i]) }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        _ => .Pass
+    } }
+}
+
+fn card(s: App, mut v: ui.View<Msg>, p: Palette, b: nalanda.Book) {
+    let selected = s.selected == Option.Some(b.id)
+    let authors = b.metadata.authors_display()
+    let synced = !s.device_keys.is_empty() && s.device_keys.contains(book_key(b.metadata.title, authors))
+    let style = v.style(ui.Style {
+        bg: .Some(if selected { p.raised } else { p.bg }), hover_bg: .Some(if selected { p.current } else { p.hover })
+        pressed_bg: .Some(p.pressed), radius: 8.0, pad: ui.Insets.all(CARD_PAD)
+        border_w: if selected { 2.0 } else { 0.0 }, border: .Some(p.accent)
+    })
+    v.col("book-${b.id}", ui.Box { style, w: .Fixed(CARD_W), gap: 4.0 }) { mut v =>
+        v.on_click(.Select(b.id))
+        cover(s, mut v, p, b, COVER_W, COVER_H)
+        // Two lines whatever the title, so every row is the same height.
+        let title = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text), clip_children: true })
+        v.text_box("title", b.metadata.title, .Fill, .Fixed(36.0), title)
+        v.row("byline", ui.Box { h: .Fixed(16.0), gap: 4.0 }) { mut v =>
+            let small = ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+            line(mut v, "authors", authors, 16.0, small)
+            if synced { label(mut v, "synced", "● device", p.ok) }
+        }
+    }
+}
+
+/// The book's cover, or its title on a blank one.
+fn cover(s: App, mut v: ui.View<Msg>, p: Palette, b: nalanda.Book, w: f32, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(p.border), radius: 6.0, clip_children: true })
+    v.stack("cover", ui.Box { style, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if b.has_cover {
+            if s.covers.image(s.cover_key(b.id, w, h)) is .Some(id) { v.image("picture", ui.Size { w, h }, id) }
+        } else {
+            let inset = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+            v.col("blank", ui.Box { style: inset, w: .Fill, h: .Fill, gap: 8.0, justify: .Center }) { mut v =>
+                let title = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center), color: .Some(p.text) })
+                v.text_box("title", b.metadata.title, .Fill, .Hug, title)
+                let small = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(p.muted) })
+                v.text_box("authors", b.metadata.authors_display(), .Fill, .Hug, small)
+            }
+        }
+    }
+}
+
+// ----- details and editor --------------------------------------------------------
+
+fn details(s: App, mut v: ui.View<Msg>, p: Palette) {
+    rule_v(mut v, "details-rule", p)
+    let chosen: Option<nalanda.Book> = if s.selected is .Some(id) { s.find_book(id) } else { .None }
+    let inset = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    // A new key per book, so each opens scrolled to its top.
+    let key = if chosen is .Some(b) { "details-${b.id}" } else { "details" }
+    v.scroll(key, ui.Box { style: inset, w: .Fixed(DETAILS_W - 1.0), h: .Fill, gap: 12.0 }) { mut v =>
+        match chosen {
+            .None => {
+                let small = ink(mut v, 13.0, ui.FACE_REGULAR, p.muted)
+                v.text_box("none", "Select a book to see its details.", .Fill, .Hug, small)
+            }
+            .Some(b) => if s.editor.book == Option.Some(b.id) { editor(s, mut v, p) } else { book_details(s, mut v, p, b) }
+        }
+    }
+}
+
+fn info_row(mut v: ui.View<Msg>, p: Palette, name: str, value: str) {
+    if value.is_empty() { return }
+    v.row(name, ui.Box { gap: 8.0 }) { mut v =>
+        let small = ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+        v.text_box("name", name, .Fixed(84.0), .Hug, small)
+        let body = ink(mut v, 13.0, ui.FACE_REGULAR, p.text)
+        prose(mut v, "value", value, body)
+    }
+}
+
+fn book_details(s: App, mut v: ui.View<Msg>, p: Palette, b: nalanda.Book) {
+    let m = b.metadata
+    let idle = s.busy.is_none()
+    v.row("picture", ui.Box { justify: .Center }) { mut v => cover(s, mut v, p, b, LARGE_COVER_W, LARGE_COVER_H) }
+    v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+        let head = ink(mut v, 17.0, ui.FACE_BOLD, p.text)
+        v.text_box("title", m.title, .Fill, .Hug, head)
+        let small = ink(mut v, 13.0, ui.FACE_REGULAR, p.muted)
+        v.text_box("authors", m.authors_display(), .Fill, .Hug, small)
+    }
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        push_button(mut v, "read", "Read", .Strong, idle && b.reading_format().is_some(), p, .Read(b.id))
+        push_button(mut v, "edit", "Edit metadata", .Plain, true, p, .Edit(b.id))
+        push_button(mut v, "remove", "Remove", .Danger, idle, p, .Remove(b.id))
+    }
+    for c in s.devices {
+        push_button(mut v, "send-${c.device.mount}", "Send to ${c.device.display_name()}", .Plain, idle, p, .SendTo { id: b.id, mount: c.device.mount.clone() })
+    }
+    v.col("info", ui.Box { gap: 6.0 }) { mut v =>
+        if m.series is .Some(name) {
+            info_row(mut v, p, "Series", if m.series_index is .Some(n) { "$name #${number_text(n)}" } else { name.clone() })
+        }
+        info_row(mut v, p, "Publisher", m.publisher ?? "")
+        info_row(mut v, p, "Published", m.published ?? "")
+        info_row(mut v, p, "Language", m.language ?? "")
+        info_row(mut v, p, "ISBN", m.identifier("isbn") ?? "")
+        info_row(mut v, p, "Tags", std.text.join(m.tags, ", "))
+        let formats: Vec<str> = ["${f.format.label()} (${human_size(f.size)})" for f in b.formats]
+        info_row(mut v, p, "Formats", std.text.join(formats, ", "))
+        let added = std.time.format_rfc3339(b.added)
+        info_row(mut v, p, "Added", added[..(std.num.min(10u64, added.len()))])
+    }
+    let targets = s.converters.targets(b)
+    v.col("convert", ui.Box { gap: 4.0 }) { mut v =>
+        label(mut v, "label", "Convert to", p.muted)
+        for r in 0..((targets.len() + 3) / 4) {
+            v.row_ix(r, ui.Box { gap: 4.0 }) { mut v =>
+                for i in (r * 4)..std.num.min(r * 4 + 4, targets.len()) {
+                    let to = targets[i]
+                    push_button(mut v, to.extension(), to.label(), .Outline, idle, p, .Convert { id: b.id, to })
+                }
+            }
+        }
+    }
+    if m.description is .Some(text) {
+        let small = ink(mut v, 13.0, ui.FACE_REGULAR, p.muted)
+        prose(mut v, "description", text, small)
+    }
+}
+
+fn edit_field(mut v: ui.View<Msg>, p: Palette, name: str, value: str, hint: str, w: ui.Sizing, field: Field) {
+    v.col(name, ui.Box { w, gap: 4.0 }) { mut v =>
+        label(mut v, "name", name, p.muted)
+        text_input(mut v, "input", name, value, hint, .Fill, p) { move text => .Type { field, text } }
+    }
+}
+
+fn editor(s: App, mut v: ui.View<Msg>, p: Palette) {
+    let e = s.editor
+    let head = ink(mut v, 17.0, ui.FACE_BOLD, p.text)
+    v.text_box("heading", "Edit metadata", .Fill, .Hug, head)
+    v.col("editor", ui.Box { gap: 8.0 }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .SaveEdit)
+        v.key(.Escape, ui.Mods {}, .CancelEdit)
+        edit_field(mut v, p, "Title", e.title, "Title", .Fill, .Title)
+        edit_field(mut v, p, "Authors (separate with &)", e.authors, "Author & Another Author", .Fill, .Authors)
+        v.row("series", ui.Box { gap: 8.0 }) { mut v =>
+            edit_field(mut v, p, "Series", e.series, "Series", .Fill, .Series)
+            edit_field(mut v, p, "Number", e.number, "1", .Fixed(70.0), .Number)
+        }
+        edit_field(mut v, p, "Tags (comma separated)", e.tags, "tag, another tag", .Fill, .Tags)
+        edit_field(mut v, p, "Publisher", e.publisher, "Publisher", .Fill, .Publisher)
+        v.row("when", ui.Box { gap: 8.0 }) { mut v =>
+            edit_field(mut v, p, "Published", e.published, "YYYY-MM-DD", .Fill, .Published)
+            edit_field(mut v, p, "Language", e.language, "en", .Fixed(90.0), .Language)
+        }
+        edit_field(mut v, p, "ISBN", e.isbn, "ISBN", .Fill, .Isbn)
+        edit_field(mut v, p, "Description ($BREAK is a line break)", e.description, "Description", .Fill, .Description)
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            push_button(mut v, "save", "Save", .Strong, true, p, .SaveEdit)
+            push_button(mut v, "cancel", "Cancel", .Quiet, true, p, .CancelEdit)
+        }
+    }
+}
+
+// ----- prompts -------------------------------------------------------------------
+
+fn prompt(s: App, mut v: ui.View<Msg>, p: Palette) {
+    let (title, detail, typed, accept) = match s.prompt {
+        .None => { return }
+        .RemoveBook { title, .. } => ("Remove “$title” from the library?", "This deletes its files from the library.", Option<str>.None, "Delete")
+        .DeleteFromDevice { book, .. } => ("Delete “${book.title}” from the device?", "This removes the file from the e-reader.", Option<str>.None, "Delete")
+        .AddBooks(path) => ("Add books", "Type the path of a book, or of a folder of books.", Option.Some(path.clone()), "Add")
+        .SwitchLibrary(path) => ("Change library", "Type the path of a library folder, or of an empty folder for a new library.", Option.Some(path.clone()), "Open")
+    }
+    ui.kit.dialog(mut v, "prompt", true, title, p.kit(), .Dismiss) { mut v => prompt_body(mut v, p, detail, typed, accept) }
+}
+
+/// The path field of the open prompt, by the containers `ui.kit.dialog` puts around it.
+fn prompt_field() -> ui.Id {
+    let id = ui.Id.root()
+    for name in ["window", "prompt", "center", "middle", "panel", "path"] { id = id.child(name) }
+    id
+}
+
+fn prompt_body(mut v: ui.View<Msg>, p: Palette, detail: str, typed: Option<str>, accept: str) {
+    let small = ink(mut v, 13.0, ui.FACE_REGULAR, p.muted)
+    v.text_box("detail", detail, .Fill, .Hug, small)
+    if typed is .Some(path) {
+        v.key(.Enter, ui.Mods {}, .Accept)
+        text_input(mut v, "path", "Path", path, "~/Books", .Fill, p) { move text => .PromptText(text) }
+    }
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+        push_button(mut v, "cancel", "Cancel", .Quiet, true, p, .Dismiss)
+        push_button(mut v, "accept", accept, if typed.is_some() { .Strong } else { .Danger }, true, p, .Accept)
+    }
+}
+
+// ----- devices -------------------------------------------------------------------
+
+fn device_view(s: App, mut v: ui.View<Msg>, p: Palette, mount: str) {
+    let .Some(c) = s.find_device(mount) else { return }
+    let owned: Set<str> = Set.new()
+    for b in s.books { let _ = owned.insert(book_key(b.metadata.title, b.metadata.authors_display())) }
+    let inset = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    v.col("device", ui.Box.fill()) { mut v =>
+        v.row("header", ui.Box { style: inset, gap: 16.0, align: .Center }) { mut v =>
+            v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                let head = ink(mut v, 17.0, ui.FACE_BOLD, p.text)
+                line(mut v, "name", c.device.display_name(), 22.0, head)
+                let small = ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+                line(mut v, "about", "Serial ${c.device.serial} · Firmware ${c.device.firmware} · $mount", 16.0, small)
+            }
+            push_button(mut v, "refresh", "Refresh", .Plain, s.busy.is_none(), p, .RefreshDevice(mount.clone()))
+        }
+        rule_h(mut v, "header-rule", p)
+        v.scroll("books", ui.Box.fill()) { mut v =>
+            for i in 0..c.books.len() { device_book(s, mut v, p, mount, c.books[i], i, owned) }
+        }
+    }
+}
+
+fn device_book(s: App, mut v: ui.View<Msg>, p: Palette, mount: str, b: nalanda.DeviceBook, ix: u64, owned: Set<str>) {
+    let sideloaded = !b.path.is_empty()
+    let kind = if !sideloaded { "Store" } else if b.content_id.is_empty() { "Pending (eject to index)" } else { "Sideloaded" }
+    let progress = match b.status {
+        .Finished => "Finished"
+        .Reading => "${(b.percent_read + 0.5).to_u64()}% read"
+        .Unread => "Unread"
+    }
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(16.0, 8.0) })
+    v.row_ix(ix, ui.Box { style: inset, gap: 12.0, align: .Center }) { mut v =>
+        v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+            let name = ink(mut v, 13.0, ui.FACE_MEDIUM, p.text)
+            line(mut v, "title", b.title, 17.0, name)
+            let small = ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+            line(mut v, "authors", b.authors, 16.0, small)
+        }
+        let plain = ink(mut v, 12.0, ui.FACE_REGULAR, p.text)
+        v.text_box("progress", progress, .Fixed(90.0), .Hug, plain)
+        let small = ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+        v.text_box("kind", kind, .Fixed(150.0), .Hug, small)
+        let ok = ink(mut v, 12.0, ui.FACE_REGULAR, p.ok)
+        v.text_box("owned", if owned.contains(book_key(b.title, b.authors)) { "In library" } else { " " }, .Fixed(80.0), .Hug, ok)
+        push_button(mut v, "delete", "Delete", .Quiet, sideloaded && s.busy.is_none(), p, .AskDelete { mount: mount.clone(), index: ix })
+    }
+    rule_h(mut v, "rule-$ix", p)
+}
+
+// ----- reader --------------------------------------------------------------------
+
+fn Reader.chapter_label(r: Reader, ix: u64) -> str { (r.doc.chapters[ix].display_title() ?? "Section ${ix + 1}").clone() }
+
+fn reader_view(s: App, mut v: ui.View<Msg>, p: Palette) {
+    let r = s.reader
+    let total = r.doc.chapters.len()
+    bar(mut v, "reader-bar", p) { mut v =>
+        push_button(mut v, "back", "← Library", .Quiet, true, p, .ShowLibrary)
+        let name = ink(mut v, 13.0, ui.FACE_MEDIUM, p.text)
+        line(mut v, "title", r.doc.title, 17.0, name)
+        label(mut v, "page-label", "Page", p.muted)
+        let theme = match s.settings.reader_theme { .App => 0u64, .Light => 1, .Sepia => 2, .Dark => 3 }
+        ui.kit.segments(mut v, "page", ["Auto", "Light", "Sepia", "Dark"], theme, 212.0, p.kit()) { i => .PageTheme(READER_THEMES[i]) }
+        push_button(mut v, "smaller", "A−", .Quiet, true, p, .Font(-1.0))
+        push_button(mut v, "larger", "A+", .Quiet, true, p, .Font(1.0))
+        push_button(mut v, "previous", "‹ Prev", .Plain, r.chapter > 0, p, .Chapter(if r.chapter > 0 { r.chapter - 1 } else { 0 }))
+        label(mut v, "where", "${std.num.min(r.chapter + 1, total)} / $total", p.muted)
+        push_button(mut v, "next", "Next ›", .Plain, r.chapter + 1 < total, p, .Chapter(r.chapter + 1))
+    }
+    v.row("reader", ui.Box.fill()) { mut v =>
+        let toc = v.style(ui.Style { bg: .Some(p.deep), pad: ui.Insets.all(8.0) })
+        v.scroll("contents", ui.Box { style: toc, w: .Fixed(239.0), h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..total {
+                let here = i == r.chapter
+                let style = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, if here { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }), color: .Some(p.text)
+                    bg: .Some(if here { p.current } else { p.deep }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed)
+                    radius: 6.0, pad: ui.Insets.xy(8.0, 4.0)
+                })
+                v.button_box("chapter-$i", r.chapter_label(i), .Fill, .Fixed(26.0), style, .Chapter(i))
+            }
+        }
+        rule_v(mut v, "contents-rule", p)
+        page(s, mut v, PageColors.of(s.settings.reader_theme, p))
+    }
+}
+
+/// The chapter, centred at a readable measure.
+fn page(s: App, mut v: ui.View<Msg>, c: PageColors) {
+    let r = s.reader
+    let size = s.settings.reader_font_size
+    let paper = v.style(ui.Style { bg: .Some(c.bg), pad: ui.Insets.xy(32.0, 40.0) })
+    // The key carries the chapter, so a new one opens at its top.
+    v.scroll("page-${r.chapter}", ui.Box { style: paper, w: .Fill, h: .Fill }) { mut v =>
+        v.row("sheet", ui.Box { justify: .Center }) { mut v =>
+            v.col("column", ui.Box { max_w: size * 38.0, gap: size * 0.8 }) { mut v =>
+                if r.chapter >= r.doc.chapters.len() || r.doc.chapters[r.chapter].blocks.is_empty() {
+                    let body = ink(mut v, size, ui.FACE_REGULAR, c.text)
+                    v.text_box("empty", "This book has no readable text.", .Fill, .Hug, body)
+                } else {
+                    let blocks = r.doc.chapters[r.chapter].blocks
+                    for i in 0..blocks.len() { block(mut v, "b$i", blocks[i], size, c) }
+                }
+            }
+        }
+    }
+}
+
+fn block(mut v: ui.View<Msg>, key: str, b: nalanda.Block, size: f32, c: PageColors) {
+    match b {
+        .Heading { level, text } => {
+            let scale = match level { 1 => 1.8, 2 => 1.5, 3 => 1.3, _ => 1.1 }
+            let style = v.style(ui.Style {
+                font: ui.Font.sized(size * scale, ui.FACE_BOLD), color: .Some(c.text)
+                pad: ui.Insets { left: 0.0, top: size * 0.6, right: 0.0, bottom: 0.0 }
+            })
+            v.text_box(key, text, .Fill, .Hug, style)
+        }
+        .Paragraph(text) => {
+            let body = ink(mut v, size, ui.FACE_REGULAR, c.text)
+            prose(mut v, key, text, body)
+        }
+        .Quote(text) => {
+            v.row(key, ui.Box { gap: 14.0 }) { mut v =>
+                let edge = v.style(ui.Style { bg: .Some(c.border) })
+                v.rect("edge", ui.Box { style: edge, w: .Fixed(2.0), h: .Fill })
+                let body = ink(mut v, size, ui.FACE_REGULAR, c.muted)
+                prose(mut v, "text", text, body)
+            }
+        }
+        .Preformatted(text) => {
+            let box = v.style(ui.Style { bg: .Some(c.code), radius: 6.0, pad: ui.Insets.all(12.0) })
+            v.col(key, ui.Box { style: box }) { mut v =>
+                let mono = ink(mut v, size * 0.85, ui.FACE_MONO, c.text)
+                prose(mut v, "text", text, mono)
+            }
+        }
+        .Separator => {
+            let style = v.style(ui.Style { font: ui.Font.aligned(size, ui.FACE_REGULAR, .Center), color: .Some(c.muted) })
+            v.text_box(key, "⁂", .Fill, .Hug, style)
+        }
+    }
+}
+
+// ----- status --------------------------------------------------------------------
+
+fn status_bar(s: App, mut v: ui.View<Msg>, p: Palette) {
+    rule_h(mut v, "status-rule", p)
+    let failed = if s.status is .Some(st) { st.error && s.busy.is_none() } else { false }
+    let text = if s.busy is .Some(b) { b.clone() } else if s.status is .Some(st) { st.text.clone() } else { "Ready" }
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if failed { p.danger } else { p.muted })
+        bg: .Some(p.bar), pad: ui.Insets.xy(12.0, 4.0)
+    })
+    v.text_box("status", text, .Fill, .Fixed(STATUS_H - 1.0), style)
+}

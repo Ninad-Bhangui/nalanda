@@ -1,0 +1,47 @@
+namespace nalanda
+
+priv fn named(title: str, author: str) -> Metadata { Metadata { title: title.clone(), authors: [author.clone()] } }
+
+test "file and folder names match calibre's" {
+    assert book_path_name(12, named("Jalāl's: Collected?", "Jalāl ad-Dīn Rūmī")) == "Jalal ad-Din Rumi/Jalal's_ Collected_ (12)"
+    assert book_path_name(1, named("  ", "Con")) == "Conw/Unknown (1)"
+    // Expected values are calibre 6.13's own construct_path_name output.
+    assert book_path_name(7, named("...", "A. B. ")) == "A. B_/_ (7)"
+    assert book_path_name(8, named("A/B+C*D", "x|y")) == "x_y/A_B_C_D (8)"
+    let long = "x".repeat(150)
+    assert book_path_name(123, named(long, "A")) == "A/${"x".repeat(95)} (123)"
+    assert format_file_name(named(long, "Jane Austen"), .Kepub) == "${"x".repeat(42)} - Jane Austen"
+}
+
+test "title sort matches calibre" {
+    assert title_sort("The Hobbit") == "Hobbit, The"
+    assert title_sort("  a Tale of Two Cities") == "Tale of Two Cities, a"
+    assert title_sort("“An Odd Book") == "Odd Book, An"
+    assert title_sort("Theory") == "Theory"
+    assert title_sort("Anathem") == "Anathem"
+    assert title_sort("The") == "The"
+}
+
+test "dates convert to and from calibre's" {
+    let .Some(t) = parse_timestamp("2026-10-16 08:28:35.115527+00:00") else { assert false
+        return }
+    assert calibre_timestamp(t) == "2026-10-16 08:28:35.115527+00:00"
+    assert parse_timestamp("2026-10-16 08:28:35") == parse_timestamp("2026-10-16T10:28:35+02:00")
+    assert parse_timestamp("2026-10-16").is_none()
+    assert published_date("0101-01-01 00:00:00+00:00").is_none()
+    assert published_date("1990-05-02 23:30:00-02:00") == Option.Some("1990-05-03")
+    assert published_date("1605-01-16 12:00:00+00:00") == Option.Some("1605-01-16")
+    assert pubdate(.Some("1851")) == "1851-01-15 12:00:00+00:00"
+    assert pubdate(.Some("1851-10")) == "1851-10-15 12:00:00+00:00"
+    assert pubdate(.Some("1851-10-18T00:00:00Z")) == "1851-10-18 12:00:00+00:00"
+    assert pubdate(.Some("1851-02-30")) == UNDEFINED_DATE
+    assert pubdate(.Some("soon")) == UNDEFINED_DATE
+    assert pubdate(.None) == UNDEFINED_DATE
+}
+
+test "languages become ISO 639-3 codes" {
+    assert language_code("en-US") == Option.Some("eng")
+    assert language_code("pl") == Option.Some("pol")
+    assert language_code("DEU") == Option.Some("deu")
+    assert language_code("x").is_none()
+}

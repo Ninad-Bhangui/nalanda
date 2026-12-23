@@ -1,0 +1,10 @@
+Package {
+    name: "nalanda"
+    deps: [
+        Dep { name: "bsqlite", source: .Path { path: "../vendor/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

@@ -1,0 +1,18 @@
+namespace nalanda
+
+test "format detection handles kepub and aliases" {
+    assert Format.from_path("a/B.kepub.epub") == Option.Some(Format.Kepub)
+    assert Format.from_path("a/B.EPUB") == Option.Some(Format.Epub)
+    assert Format.from_path("x.htm") == Option.Some(Format.Html)
+    assert Format.from_path("x.azw") == Option.Some(Format.Azw3)
+    assert Format.from_path("dir.epub/noext").is_none()
+    assert Format.parse("kepub") == Option.Some(Format.Kepub)
+    assert Format.parse(".PDF") == Option.Some(Format.Pdf)
+    assert Format.parse("doc").is_none()
+}
+
+test "author sort moves the last name first" {
+    assert author_sort("Jane Austen") == "Austen, Jane"
+    assert author_sort("Austen, Jane") == "Austen, Jane"
+    assert author_sort("Homer") == "Homer"
+}

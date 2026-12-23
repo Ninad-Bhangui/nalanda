@@ -1,0 +1,194 @@
+namespace nalanda
+
+/// Ebook file formats Nalanda knows about.
+@derive(Copy, Eq, Ord, Show)
+pub enum Format { Epub, Kepub, Pdf, Mobi, Azw3, Fb2, Txt, Html, Rtf, Docx, Cbz, Cbr }
+
+pub const FORMATS: [Format; 12] = [
+    Format.Epub, Format.Kepub, Format.Pdf, Format.Mobi, Format.Azw3, Format.Fb2,
+    Format.Txt, Format.Html, Format.Rtf, Format.Docx, Format.Cbz, Format.Cbr,
+]
+
+/// File extension without the leading dot.
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Epub => "epub", .Kepub => "kepub.epub", .Pdf => "pdf", .Mobi => "mobi", .Azw3 => "azw3", .Fb2 => "fb2",
+        .Txt => "txt", .Html => "html", .Rtf => "rtf", .Docx => "docx", .Cbz => "cbz", .Cbr => "cbr",
+    }
+}
+
+pub fn Format.mime(f: Format) -> str {
+    match f {
+        .Epub | .Kepub => "application/epub+zip"
+        .Pdf => "application/pdf"
+        .Mobi => "application/x-mobipocket-ebook"
+        .Azw3 => "application/vnd.amazon.ebook"
+        .Fb2 => "application/x-fictionbook+xml"
+        .Txt => "text/plain; charset=utf-8"
+        .Html => "text/html; charset=utf-8"
+        .Rtf => "application/rtf"
+        .Docx => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        .Cbz => "application/vnd.comicbook+zip"
+        .Cbr => "application/vnd.comicbook-rar"
+    }
+}
+
+/// Calibre's name for a format, as stored in `data.format` and shown to people.
+pub fn Format.label(f: Format) -> str {
+    if f is .Kepub { "KEPUB" } else { f.extension().ascii_upper_str() }
+}
+
+/// The name the HTTP API uses.
+pub fn Format.key(f: Format) -> str { f.label().ascii_lower_str() }
+
+pub fn Format.parse(s: str) -> Option<Format> {
+    let name = std.text.ascii_lower_str(s.trim_matches(" \t\n."))
+    for f in FORMATS {
+        if f.extension() == name || f.key() == name { return .Some(f) }
+    }
+    .None
+}
+
+/// Detects the format from a file name, handling the double `.kepub.epub` extension.
+pub fn Format.from_path(path: str) -> Option<Format> {
+    let name = file_name(path).ascii_lower_str()
+    if name.ends_with(".kepub.epub") || name.ends_with(".kepub") { return .Some(.Kepub) }
+    let dot = name.rfind(".") catch { NotFound { .. } => { return .None } }
+    let ext = name[(dot + 1)..]
+    if ext == "htm" || ext == "xhtml" { return .Some(.Html) }
+    if ext == "azw" { return .Some(.Azw3) }
+    Format.parse(ext)
+}
+
+/// The last component of a `/`-separated path.
+pub fn file_name(path: str) -> str {
+    let at = path.rfind("/") catch { NotFound { .. } => { return path.clone() } }
+    path[(at + 1)..].clone()
+}
+
+/// A file name without its (possibly double) extension.
+pub fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    if name.ascii_lower_str().ends_with(".kepub.epub") { return name[..(name.len() - 11)].clone() }
+    let dot = name.rfind(".") ?? name.len()
+    name[..dot].clone()
+}
+
+@derive(Eq, Show)
+pub struct Identifier { scheme: str, value: str }
+
+/// Descriptive metadata for a book, independent of where it is stored.
+@derive(Eq, Show)
+pub struct Metadata {
+    title: str = ""
+    authors: Vec<str> = []
+    series: Option<str> = .None
+    series_index: Option<f64> = .None
+    publisher: Option<str> = .None
+    language: Option<str> = .None
+    /// Publication date as found in the source, usually ISO 8601.
+    published: Option<str> = .None
+    description: Option<str> = .None
+    tags: Vec<str> = []
+    /// One value per scheme, sorted by scheme.
+    identifiers: Vec<Identifier> = []
+}
+
+pub fn Metadata.authors_display(m: Metadata) -> str {
+    if m.authors.is_empty() { "Unknown" } else { std.text.join(m.authors, " & ") }
+}
+
+pub fn Metadata.identifier(m: Metadata, scheme: str) -> Option<str> {
+    for i in m.identifiers {
+        if i.scheme == scheme { return .Some(i.value.clone()) }
+    }
+    .None
+}
+
+/// Adds an identifier unless its scheme already has one.
+pub fn Metadata.add_identifier(mut m: Metadata, scheme: str, value: str) {
+    if m.identifier(scheme).is_some() { return }
+    m.identifiers.push(Identifier { scheme: scheme.clone(), value: value.clone() })
+    m.identifiers.sort_by { a, b => std.text.cmp(a.scheme, b.scheme) }
+}
+
+/// "Jane Austen" to "Austen, Jane"; names already containing a comma are kept.
+pub fn author_sort(raw: str) -> str {
+    let name = raw.trim()
+    if name.contains(",") { return name }
+    let at = name.rfind(" ") catch { NotFound { .. } => { return name } }
+    let last: view str = name[(at + 1)..]
+    let first: view str = name[..at]
+    "$last, $first"
+}
+
+/// One stored file of a book in a given format.
+@derive(Copy, Eq, Show)
+pub struct FormatFile { format: Format, size: u64 }
+
+/// A book as stored in a library.
+@derive(Eq, Show)
+pub struct Book {
+    id: i64
+    metadata: Metadata
+    formats: Vec<FormatFile> = []
+    has_cover: bool = false
+    added: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    modified: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+}
+
+pub fn Book.has_format(b: Book, format: Format) -> bool {
+    for f in b.formats { if f.format == format { return true } }
+    false
+}
+
+/// The format a reader should open, in order of how well Nalanda renders it.
+pub fn Book.reading_format(b: Book) -> Option<Format> {
+    if b.has_format(.Epub) { return .Some(.Epub) }
+    if b.has_format(.Kepub) { return .Some(.Kepub) }
+    if b.has_format(.Txt) { return .Some(.Txt) }
+    .None
+}
+
+/// Everything that can go wrong, with enough detail to show to a person.
+@derive(Eq, Show)
+pub enum Error {
+    NotFound(i64)
+    MissingFormat { id: i64, format: Format }
+    Cover(str)
+    Malformed(str)
+    Unsupported(str)
+    Convert(str)
+    Device(str)
+    Io(str)
+    Db(str)
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotFound(id) => "book $id not found"
+        .MissingFormat { id, format } => "book $id has no ${format.label()} file"
+        .Cover(why) => "cover image: $why"
+        .Malformed(why) => "malformed $why"
+        .Unsupported(what) => "unsupported format: $what"
+        .Convert(why) => why.clone()
+        .Device(why) => why.clone()
+        .Io(why) => "io: $why"
+        .Db(why) => "database: $why"
+    }
+}
+
+pub fn io_error(e: std.sys.IoError) -> Error {
+    let why = match e.kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Other(code) => "error $code"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        _ => "input/output error"
+    }
+    Error.Io("$why: ${e.path}")
+}

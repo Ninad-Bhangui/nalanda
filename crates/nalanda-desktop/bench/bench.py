@@ -81,7 +81,9 @@ def run_one(watcher, notches, cmd, shot=None):
     out["idle_cpu_ms"] = cpu_ms(p.pid) - c0
 
     pointer = VPointer()
-    # Over the grid, between the 220 pt sidebar and the 340 pt details panel.
+    # Over the grid, between the 220 pt sidebar and the 340 pt details panel. Two moves, because the
+    # pointer may still be there from the last run, and an app that saw no motion may ignore the wheel.
+    pointer.move_to(600, 420)
     pointer.move_to(580, 400)
     time.sleep(0.5)
     c0 = cpu_ms(p.pid)

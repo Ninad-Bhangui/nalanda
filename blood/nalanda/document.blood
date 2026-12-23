@@ -1,0 +1,298 @@
+namespace nalanda
+
+// A format-independent, reflowable view of a book's text, and how HTML and plain text become one. It is deliberately
+// simpler than HTML and CSS: it is what the reader lays out and what text-based conversions are built from.
+
+@derive(Eq, Show)
+pub enum Block {
+    Heading { level: u8, text: str }
+    Paragraph(str)
+    Quote(str)
+    Preformatted(str)
+    Separator
+}
+
+@derive(Eq, Show)
+pub struct Chapter { title: Option<str> = .None, blocks: Vec<Block> = [] }
+
+@derive(Eq, Show)
+pub struct Document { title: str = "", chapters: Vec<Chapter> = [] }
+
+/// A chapter's title, falling back to its first heading.
+pub fn Chapter.display_title(c: Chapter) -> Option<str> {
+    if c.title.is_some() { return c.title.clone() }
+    for b in c.blocks {
+        if b is .Heading { text, .. } { return .Some(text.clone()) }
+    }
+    .None
+}
+
+/// Plain-text rendering, used by EPUB to TXT conversion.
+fn Document.to_plain_text(d: Document) -> str {
+    let out = ""
+    for chapter in d.chapters {
+        for block in chapter.blocks {
+            match block {
+                .Separator => out.push("* * *")
+                .Quote(text) => {
+                    let first = true
+                    for line in text.lines() {
+                        if !first { out.push("\n") }
+                        first = false
+                        out.push("    $line")
+                    }
+                }
+                .Heading { text, .. } => out.push(text)
+                .Paragraph(text) => out.push(text)
+                .Preformatted(text) => out.push(text)
+            }
+            out.push("\n\n")
+        }
+        out.push("\n")
+    }
+    let end: view str = out.trim_end_view()
+    "$end\n"
+}
+
+// ----- plain text ----------------------------------------------------------------
+
+/// Splits plain text into paragraphs on blank lines. Lines that look like chapter markers ("Chapter 3",
+/// "CHAPTER IV") start a new chapter.
+fn chapters_from_text(raw: str) -> Vec<Chapter> {
+    let chapters: Vec<Chapter> = []
+    let current = Chapter {}
+    for part in raw.replace("\r\n", "\n").split("\n\n") {
+        let para = collapse_lines(part)
+        if para.is_empty() { continue }
+        if is_chapter_heading(para) {
+            if !current.blocks.is_empty() { chapters.push(std.mem.replace(mut current, Chapter {})) }
+            current.title = .Some(para.clone())
+            current.blocks.push(.Heading { level: 2, text: para })
+        } else if para == "* * *" || para == "***" {
+            current.blocks.push(.Separator)
+        } else {
+            current.blocks.push(.Paragraph(para))
+        }
+    }
+    if !current.blocks.is_empty() { chapters.push(current) }
+    chapters
+}
+
+/// Trims every line and joins them with spaces.
+priv fn collapse_lines(s: str) -> str {
+    let lines: Vec<str> = []
+    for line in s.split("\n") { lines.push(line.trim()) }
+    std.text.join(lines, " ").trim()
+}
+
+priv fn is_chapter_heading(para: str) -> bool {
+    if para.len() > 60 { return false }
+    let lower = para.lower()
+    for start in ["chapter ", "part ", "book ", "prologue", "epilogue"] {
+        if lower.starts_with(start) { return true }
+    }
+    false
+}
+
+// ----- HTML ----------------------------------------------------------------------
+
+/// A table-of-contents entry that points into the middle of a file: an element id and the chapter's title.
+pub struct Anchor { id: str, title: str }
+
+@derive(Copy, Eq)
+enum TextKind { Paragraph, Heading(u8), Quote, Pre }
+
+/// An open element: whether it set a text kind, and whether its content is skipped.
+struct OpenElement { name: str, block: bool, skipped: bool }
+
+/// Marks `<br>` in the text buffer; source newlines are ordinary whitespace. A private-use character, so whitespace
+/// collapsing leaves it alone.
+const LINE_BREAK: str = "\u{e000}"
+
+struct Split { block: u64, anchor: u64 }
+
+struct HtmlWalker {
+    blocks: Vec<Block> = []
+    buf: str = ""
+    kinds: Vec<TextKind> = []
+    open: Vec<OpenElement> = []
+    splits: Vec<Split> = []
+}
+
+priv fn is_block(name: str) -> bool {
+    for n in ["p", "div", "section", "article", "aside", "header", "footer", "li", "dt", "dd", "tr", "figcaption", "body", "table", "ul", "ol"] {
+        if n == name { return true }
+    }
+    false
+}
+
+priv fn is_void(name: str) -> bool {
+    for n in ["area", "base", "col", "embed", "img", "input", "link", "meta", "param", "source", "track", "wbr", "br", "hr"] {
+        if n == name { return true }
+    }
+    false
+}
+
+priv fn heading_level(name: str) -> u8 {
+    if name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6' { name.byte(1) - '0' } else { 0 }
+}
+
+priv fn HtmlWalker.kind(w: HtmlWalker) -> TextKind {
+    if w.kinds.is_empty() { .Paragraph } else { w.kinds[w.kinds.len() - 1] }
+}
+
+priv fn HtmlWalker.flush(mut w: HtmlWalker) {
+    let raw = std.mem.take(mut w.buf)
+    let kind = w.kind()
+    if kind is .Pre {
+        let text = raw.replace(LINE_BREAK, "\n").trim_matches("\n").clone()
+        if !text.trim().is_empty() { w.blocks.push(.Preformatted(text)) }
+        return
+    }
+    let lines: Vec<str> = []
+    for part in raw.split(LINE_BREAK) {
+        let line = collapse_whitespace(part)
+        if !line.is_empty() { lines.push(line) }
+    }
+    if lines.is_empty() { return }
+    let text = std.text.join(lines, "\n")
+    w.blocks.push(match kind {
+        .Heading(level) => Block.Heading { level, text }
+        .Quote => Block.Quote(text)
+        _ => Block.Paragraph(text)
+    })
+}
+
+/// Closes open elements down to index `to`.
+priv fn HtmlWalker.close_to(mut w: HtmlWalker, to: u64) {
+    while w.open.len() > to {
+        let .Some(e) = w.open.try_pop() else { return }
+        if e.block {
+            w.flush()
+            let _ = w.kinds.try_pop()
+        }
+    }
+}
+
+/// The innermost open element named one of `names`, looking no further out than one named in `stops`.
+priv fn HtmlWalker.innermost(w: HtmlWalker, names: [str], stops: [str]) -> Option<u64> {
+    let i = w.open.len()
+    while i > 0 {
+        i -= 1
+        for n in names { if w.open[i].name == n { return .Some(i) } }
+        for n in stops { if w.open[i].name == n { return .None } }
+    }
+    .None
+}
+
+priv fn HtmlWalker.is_skipping(w: HtmlWalker) -> bool { !w.open.is_empty() && w.open[w.open.len() - 1].skipped }
+
+/// Closes the elements HTML ends implicitly when `name` starts.
+priv fn HtmlWalker.close_implied(mut w: HtmlWalker, name: str) {
+    let in_head = w.innermost(["head"], [])
+    let head_only = name == "title" || name == "meta" || name == "link" || name == "style" || name == "script" || name == "base"
+        || name == "noscript"
+    if in_head is .Some(i) { if !head_only { w.close_to(i) } }
+    let table: [str; 3] = ["table", "td", "th"]
+    let from: Option<u64> = .None
+    if name == "li" { from = w.innermost(["li"], ["ul", "ol", "table"]) }
+    if name == "dt" || name == "dd" { from = w.innermost(["dt", "dd"], ["dl", "table"]) }
+    if name == "tr" { from = w.innermost(["tr"], ["table"]) }
+    if name == "td" || name == "th" { from = w.innermost(["td", "th"], ["table"]) }
+    if from is .Some(i) { w.close_to(i) }
+    let ends_p = is_block(name) && name != "tr" && name != "body" || heading_level(name) > 0 || name == "blockquote" || name == "pre"
+        || name == "hr" || name == "dl" || name == "nav" || name == "figure" || name == "main"
+    if ends_p { if w.innermost(["p"], table) is .Some(i) { w.close_to(i) } }
+}
+
+priv fn HtmlWalker.start(mut w: HtmlWalker, name: str, attrs: Vec<Attr>, closed: bool, anchors: Vec<Anchor>) {
+    if w.is_skipping() && w.innermost(["head"], ["svg", "nav"]).is_none() {
+        if !closed && !is_void(name) { w.open.push(OpenElement { name: name.clone(), block: false, skipped: true }) }
+        return
+    }
+    w.close_implied(name)
+    if w.is_skipping() {
+        if !closed && !is_void(name) { w.open.push(OpenElement { name: name.clone(), block: false, skipped: true }) }
+        return
+    }
+    if attr_value(attrs, "id") is .Some(id) {
+        for a in 0..anchors.len() {
+            let known = false
+            for s in w.splits { known = known || s.anchor == a }
+            if anchors[a].id == id && !known {
+                w.flush()
+                w.splits.push(Split { block: w.blocks.len(), anchor: a })
+            }
+        }
+    }
+    if name == "br" { w.buf.push(LINE_BREAK) }
+    if name == "hr" {
+        w.flush()
+        w.blocks.push(.Separator)
+    }
+    if is_void(name) { return }
+    let skipped = name == "head" || name == "script" || name == "style" || name == "title" || name == "svg" || name == "nav"
+    let level = heading_level(name)
+    let block = level > 0 || name == "blockquote" || name == "pre" || is_block(name)
+    if block && !skipped {
+        w.flush()
+        let kind = w.kind()
+        w.kinds.push(if level > 0 { TextKind.Heading(level) } else if name == "blockquote" { TextKind.Quote } else if name == "pre" { TextKind.Pre } else { kind })
+    }
+    w.open.push(OpenElement { name: name.clone(), block: block && !skipped, skipped })
+    if closed { w.close_to(w.open.len() - 1) }
+}
+
+fn chapter_from_html(html: str) -> Chapter {
+    for c in move chapters_from_html(html, .None, []) { return c }
+    Chapter {}
+}
+
+/// Converts one HTML file into chapters, splitting at the elements in `anchors`. EPUBs often pack several chapters
+/// into one file and point the table of contents at `file#id`.
+fn chapters_from_html(html: str, title: Option<str>, anchors: Vec<Anchor>) -> Vec<Chapter> {
+    let reader = HtmlReader { src: html.clone() }
+    let w = HtmlWalker {}
+    let doc_title: Option<str> = .None
+    let in_title = false
+    while reader.next() is .Some(m) {
+        match m {
+            .Text(text) => {
+                if in_title && doc_title.is_none() {
+                    let t = collapse_whitespace(text)
+                    if !t.is_empty() { doc_title = .Some(t) }
+                }
+                in_title = false
+                if !w.is_skipping() { w.buf.push(text) }
+            }
+            .Open { name, attrs, closed } => {
+                in_title = name == "title" && !closed
+                w.start(name, attrs, closed, anchors)
+            }
+            .Close(name) => {
+                in_title = false
+                if name == "br" && !w.is_skipping() { w.buf.push(LINE_BREAK) }
+                if w.innermost([name], []) is .Some(i) { w.close_to(i) }
+            }
+        }
+    }
+    w.close_to(0)
+    w.flush()
+
+    let chapters: Vec<Chapter> = []
+    let current = Chapter { title: if title.is_some() { title.clone() } else { doc_title } }
+    let at = 0u64
+    let split = 0u64
+    for block in move w.blocks {
+        while split < w.splits.len() && w.splits[split].block == at {
+            if !current.blocks.is_empty() { chapters.push(std.mem.replace(mut current, Chapter {})) }
+            current = Chapter { title: .Some(anchors[w.splits[split].anchor].title.clone()) }
+            split += 1
+        }
+        current.blocks.push(block)
+        at += 1
+    }
+    if !current.blocks.is_empty() { chapters.push(current) }
+    if chapters.is_empty() { chapters.push(Chapter {}) }
+    chapters
+}

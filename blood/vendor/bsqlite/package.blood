@@ -1,0 +1,2 @@
+/// Pure Blood SQLite 3 engine, patched for calibre's triggers. See VENDORED.md.
+Package { name: "bsqlite", src: ".", caps: [.Clock, .Fs, .Stdio] }

@@ -1,0 +1,116 @@
+namespace nalanda
+
+// What Nalanda learns from a book file: its metadata, cover and readable text.
+
+/// Everything Nalanda can learn from a file before importing it.
+pub struct BookInfo { format: Format, metadata: Metadata, cover: Option<Cover> = .None }
+
+/// Reads metadata (and the cover, where the format embeds one). Formats without a reader still succeed with metadata
+/// guessed from the file name, so any ebook can be added to a library.
+fn read_book_info(path: str) -> BookInfo needs { std.sys.Fs } fails { Error } {
+    let .Some(format) = Format.from_path(path) else { fail .Unsupported(path.clone()) }
+    let metadata = Metadata {}
+    let cover: Option<Cover> = .None
+    if format is .Epub | .Kepub {
+        let book = Epub.open(path)?
+        cover = book.cover()?
+        metadata = book.metadata.clone()
+    } else if format is .Pdf {
+        metadata = read_pdf_metadata(read_file(path)?)?
+    }
+    fill_from_file_name(mut metadata, path)
+    BookInfo { format, metadata, cover }
+}
+
+/// Extracts readable content for the built-in reader.
+pub fn read_document(path: str) -> Document needs { std.sys.Fs } fails { Error } {
+    let format = Format.from_path(path)
+    if format is .Some(.Epub) || format is .Some(.Kepub) {
+        let book = Epub.open(path)?
+        return book.document()?
+    }
+    if format is .Some(.Txt) {
+        return Document { title: file_stem(path), chapters: chapters_from_text(std.text.from_utf8_lossy(read_file(path)?)) }
+    }
+    if format is .Some(.Html) {
+        return Document { title: file_stem(path), chapters: [chapter_from_html(std.text.from_utf8_lossy(read_file(path)?))] }
+    }
+    let what = if format is .Some(f) { f.label() } else { "this file" }
+    fail .Unsupported("the built-in reader cannot open $what")
+}
+
+/// Calibre-style fallback: "Author - Title.epub" or just "Title.epub".
+fn fill_from_file_name(mut m: Metadata, path: str) {
+    let stem = file_stem(path)
+    let author: Option<str> = .None
+    let title = stem.trim()
+    if (try stem.find(" - ")) is .Ok(at) {
+        author = .Some(stem[..at].clone().trim())
+        title = stem[(at + 3)..].clone().trim()
+    }
+    if m.title.trim().is_empty() { m.title = title }
+    if m.authors.is_empty() { if author is .Some(a) { m.authors.push(a) } }
+}
+
+/// Reads the PDF document information dictionary. Cover thumbnails need a PDF rasterizer and are not extracted.
+fn read_pdf_metadata(data: Vec<u8>) -> Metadata fails { Error } {
+    let m = Metadata {}
+    let doc = pdf.parse_doc(data) catch {
+        // Encrypted and unusual files still import, under their file name.
+        pdf.Error.Unsupported { .. } => { return m }
+        e => { fail Error.Malformed("PDF: ${pdf.format_pdf_error(e)}") }
+    }
+    let .Some(info) = doc.info_ref else { return m }
+    let .Ok(dict) = (try pdf.get_obj(data, mut doc, info.0)) else { return m }
+    m.title = pdf_text(data, mut doc, dict, b"Title") ?? ""
+    if pdf_text(data, mut doc, dict, b"Author") is .Some(authors) { m.authors = split_authors(authors) }
+    m.description = pdf_text(data, mut doc, dict, b"Subject")
+    if pdf_text(data, mut doc, dict, b"Keywords") is .Some(words) {
+        for w in words.replace(";", ",").split(",") { if !w.trim().is_empty() { m.tags.push(w.trim()) } }
+    }
+    m
+}
+
+priv fn pdf_text(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: [u8]) -> Option<str> {
+    let .Some(entry) = pdf.dict_get(data, doc.arena, doc.objstm_pool, dict, key) else { return .None }
+    let .Ok(id) = (try pdf.resolve_obj(data, mut doc, entry)) else { return .None }
+    match pdf.arena_get(doc.arena, id) {
+        .Str(span) => {
+            let raw = std.bytes.Bytes.new()
+            pdf.push_span(mut raw, data, doc.arena.pool(), doc.objstm_pool, span)
+            let text = decode_pdf_string(raw).trim()
+            if text.is_empty() { .None } else { .Some(text) }
+        }
+        _ => .None
+    }
+}
+
+/// PDF text strings are UTF-16BE or UTF-8 with a byte order mark, or PDFDocEncoding (about Latin-1).
+fn decode_pdf_string(bytes: [u8]) -> str {
+    if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        let units: Vec<u16> = []
+        let i = 2u64
+        while i + 1 < bytes.len() {
+            units.push(bytes[i].to_u16() * 256 + bytes[i + 1].to_u16())
+            i += 2
+        }
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { return std.text.from_utf8_lossy(bytes[3..]) }
+    let out = ""
+    for b in bytes { out.push_scalar(b.to_u32()) }
+    out
+}
+
+fn split_authors(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in s.replace(";", "&").replace(" and ", "&").split("&") { if !name.trim().is_empty() { out.push(name.trim()) } }
+    out
+}
+
+/// Calibre always stores the cover as JPEG in `cover.jpg`.
+fn cover_jpeg(data: Vec<u8>) -> Vec<u8> fails { Error } {
+    if data.len() > 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff { return data.clone() }
+    let decoded = image.decode(data, image.Caps.default()) catch { e => { fail Error.Cover("cannot read this image") } }
+    image.jpeg_encode(decoded, 90) catch { e => { fail Error.Cover("cannot store this image as JPEG") } }
+}

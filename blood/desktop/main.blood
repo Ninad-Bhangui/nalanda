@@ -1,0 +1,176 @@
+namespace nalanda_desktop
+
+// Nalanda's desktop app, in Blood.
+//
+// Usage: `nalanda_desktop [FILES...]`. Files and folders given on the command line are imported. The library folder is
+// the one chosen in the app (`~/Nalanda Library` at first); `NALANDA_LIBRARY` overrides it, and `NALANDA_BIND` where
+// the content server listens.
+
+const WINDOW: ui.app.WindowSpec = ui.app.WindowSpec {
+    kind: ui.app.WindowKind.Standard { initial_size: ui.app.Size { w: 1280.0, h: 820.0 }, min: Option.Some(ui.app.Size { w: 900.0, h: 560.0 }) }
+    theme: ui.tokens.Theme.Light
+    capacity: 4096
+}
+
+/// The library to open, and what to tell the user when it is not the one they chose.
+fn choose_library(settings: nalanda.Settings) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let fallback = nalanda.default_library_dir()
+    if !(std.sys.Env.var("NALANDA_LIBRARY") ?? "").is_empty() { return (fallback, "") }
+    match settings.library_dir {
+        .None => (fallback, "")
+        // Don't recreate a chosen folder that is gone, e.g. on an unplugged drive.
+        .Some(dir) => if nalanda.is_dir(dir) { (dir.clone(), "") } else { (fallback, "Library folder $dir not found; opened the default library instead") }
+    }
+}
+
+priv fn start(imports: Vec<str>) -> App needs { std.sys.Host } fails { nalanda.Error } {
+    let settings_path = nalanda.default_settings_path()
+    let settings = nalanda.Settings.load(settings_path)
+    let (dir, warning) = choose_library(settings)
+    if dir.is_empty() { fail .Io("set NALANDA_LIBRARY") }
+    let s = App {
+        lib: nalanda.Library.open(dir, nalanda.default_backup_dir())?
+        converters: nalanda.Converters.detect(), settings, settings_path
+    }
+    s.reload()
+    if !warning.is_empty() { s.error(warning) }
+    if !imports.is_empty() { s.import(imports) }
+    s
+}
+
+priv fn close_unserved(move left: Serving) needs { std.sys.Net } {
+    let Serving { srv, .. } = move left
+    http.BoundServer.close(move srv)
+}
+
+/// Starts, stops or moves the content server as `s` asks. Its handle is kept from binding until the worker is done.
+priv fn run_server(mut s: App, move running: Option<http.ServerHandle>, servers: std.sync.Channel<Serving>, address: str) -> Option<http.ServerHandle> needs { std.sys.Net, std.sys.Env } {
+    match move running {
+        .Some(handle) => {
+            if !s.serve || s.restart_server {
+                handle.shutdown()
+                s.restart_server = false
+                s.server_url = ""
+            }
+            .Some(move handle)
+        }
+        .None if !s.serve => .None
+        .None => match move (try nalanda_server.bind(address)) {
+            .Ok((srv, handle)) => {
+                match move servers.send(Serving { srv: move srv, api: nalanda_server.Api.new(s.lib, s.converters) }) {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) => close_unserved(move item)
+                    .Err(.Closed { item }) => close_unserved(move item)
+                }
+                s.server_url = "http://$address"
+                .Some(move handle)
+            }
+            .Err(e) => {
+                s.serve = false
+                s.error("Could not start server: ${e.message()}")
+                .None
+            }
+        }
+    }
+}
+
+priv fn run(move s: App) -> u8 needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, WakeSys } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let jobs = std.sync.Channel.unbounded<Work>()
+    defer std.sync.Channel.release(move jobs)
+    let covers = std.sync.Channel.unbounded<CoverWork>()
+    defer std.sync.Channel.release(move covers)
+    let results = std.sync.Channel.unbounded<Done>()
+    defer std.sync.Channel.release(move results)
+    let servers = std.sync.Channel.unbounded<Serving>()
+    defer std.sync.Channel.close_drain(move servers) { move left => close_unserved(move left) }
+    let quitting = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move quitting)
+    let address = std.sys.Env.var("NALANDA_BIND") ?? "127.0.0.1:8083"
+
+    // The workers wake the window, so it opens first.
+    r.wake_now()
+    if !turn(mut r, mut s) || !r.is_open(ui.app.MAIN) {
+        std.sys.Stdio.eprintln("nalanda: could not open a window")
+        return 2
+    }
+    let window = r.window_handle(ui.app.MAIN)
+    let running: Option<http.ServerHandle> = .None
+    defer { if move running is .Some(handle) { http.ServerHandle.release(move handle) } }
+    scope {
+        let job_task = fork { job_worker(jobs, results, window, quitting) }
+        let device_task = fork { device_watcher(results, window, quitting) }
+        let server_task = fork { server_worker(servers, results, window) }
+        let cover_task_1 = fork { cover_worker(covers, results, window) }
+        let cover_task_2 = fork { cover_worker(covers, results, window) }
+        let cover_task_3 = fork { cover_worker(covers, results, window) }
+        loop {
+            let changed = false
+            while move results.try_recv() is .Ok(done) {
+                changed = true
+                match move done {
+                    .Cover { key, generation, image } => {
+                        r.with_window(ui.app.MAIN) { mut w =>
+                            s.covers.arrived(generation, key, w.upload_image(image.pixels, image.w.to_u64(), image.h.to_u64()))
+                        }
+                    }
+                    .ServerStopped(why) => {
+                        if move std.mem.replace(mut running, .None) is .Some(handle) { http.ServerHandle.release(move handle) }
+                        if !why.is_empty() { s.serve = false }
+                        s.finish(.ServerStopped(why))
+                    }
+                    other => s.finish(move other)
+                }
+            }
+            let (url, serve) = (s.server_url.clone(), s.serve)
+            running = run_server(mut s, move running, servers, address)
+            if s.server_url != url || s.serve != serve { changed = true }
+            for job in std.mem.replace(mut s.jobs, []) { let _ = jobs.send(Work { lib: s.lib.clone(), converters: s.converters.clone(), job: job.clone() }) }
+            s.want_covers()
+            for key in std.mem.replace(mut s.covers.wanted, []) { let _ = covers.send(CoverWork { lib: s.lib.clone(), key, generation: s.covers.generation }) }
+            for id in std.mem.replace(mut s.covers.freed, []) { r.with_window(ui.app.MAIN) { mut w => w.release_image(id) } }
+            if changed { r.invalidate(ui.app.MAIN) }
+            if !turn(mut r, mut s) { break }
+        }
+        quitting.notify_all()
+        jobs.close()
+        covers.close()
+        servers.close()
+        if running is .Some(handle) { handle.shutdown() }
+        job_task.join_ok()
+        device_task.join_ok()
+        server_task.join_ok()
+        cover_task_1.join_ok()
+        cover_task_2.join_ok()
+        cover_task_3.join_ok()
+    }
+    0
+}
+
+/// Draws if something changed, then waits for input or a worker. False once the window is closed.
+priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { Disk, ui.WindowHost } {
+    r.next(mut s, { s, mut sh =>
+        sh.window_with(ui.app.MAIN, "Nalanda", ui.app.WindowSpec { theme: Palette.of(s.dark()).kit(), ..WINDOW })
+        sh.on_change { info => .Resized(info) }
+    }, { _, s, mut v => view(s, mut v) }, { mut s, move msg, mut c =>
+        let asked = msg is .AskAdd || msg is .AskLibrary
+        update(mut s, move msg)
+        if asked { c.focus(prompt_field()) }
+    })
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.contains("-h") || args.contains("--help") {
+        let _ = try std.sys.Stdio.write_out("usage: nalanda_desktop [FILES...]\n")
+        return 0
+    }
+    match move (try start(args)) {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("nalanda: ${e.message()}")
+            1
+        }
+        .Ok(app) => provide { std.tasks.PoolTasks, ui.WindowHost, WakeSys } { run(move app) }
+    }
+}

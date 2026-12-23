@@ -1,0 +1,441 @@
+namespace nalanda
+
+// EPUB 2 and 3 reading (package metadata, cover, spine, table of contents) and a minimal EPUB 3 writer.
+
+/// Cover image bytes together with their media type.
+@derive(Eq)
+pub struct Cover { data: Vec<u8>, media_type: str }
+
+struct ManifestItem { id: str, href: str, media_type: str, properties: str }
+
+/// A table-of-contents entry in reading order; `fragment` is empty when it means the whole file.
+struct TocEntry { file: str, fragment: str, title: str }
+
+pub struct Epub {
+    archive: zip.Archive
+    /// Directory of the package file inside the archive, used to resolve hrefs.
+    base: str
+    metadata: Metadata = Metadata {}
+    manifest: Vec<ManifestItem> = []
+    spine: Vec<str> = []
+    cover_id: str = ""
+    toc: Vec<TocEntry> = []
+}
+
+/// Books with many large illustrations go past the package's defaults.
+priv fn zip_limits() -> zip.Options {
+    zip.Options { max_archive_bytes: 4_294_967_296, max_entry_bytes: 536_870_912, max_inflated_bytes: 8_589_934_592, max_inflate_bytes: 536_870_912 }
+}
+
+priv fn read_entry(archive: zip.Archive, name: str) -> Vec<u8> fails { Error } {
+    archive.bytes(name, zip_limits()) catch { e => { fail Error.Malformed("EPUB: cannot read `$name`") } }
+}
+
+priv fn read_entry_text(archive: zip.Archive, name: str) -> str fails { Error } {
+    let text = std.text.from_utf8_lossy(read_entry(archive, name)?)
+    text.trim_matches("\u{feff}").clone()
+}
+
+fn Epub.open(path: str) -> Epub needs { std.sys.Fs } fails { Error } {
+    let bytes = read_file(path)?
+    let archive = zip.Archive.from_bytes_with(bytes, zip_limits()) catch { e => { fail Error.Malformed("EPUB: not a ZIP archive") } }
+    let container = parse_xml(read_entry_text(archive, "META-INF/container.xml")?)?
+    let .Some(root) = find_node(container, "rootfile", 0, container.len()) else { fail .Malformed("EPUB: container.xml has no rootfile") }
+    let .Some(opf_path) = attr_value(container[root].attrs, "full-path") else { fail .Malformed("EPUB: container.xml has no rootfile") }
+    let base = match (try opf_path.rfind("/")) {
+        .Ok(at) => opf_path[..(at + 1)].clone()
+        .Err(_) => ""
+    }
+    let opf = parse_xml(read_entry_text(archive, opf_path)?)?
+    let book = Epub { archive, base }
+    read_metadata(mut book, opf)
+    let ncx_id = read_manifest(mut book, opf)
+    book.toc = read_toc(book, ncx_id)
+    book
+}
+
+/// EPUB 3 refinements: the text of `<meta refines="#id" property="...">`.
+priv fn refinement(opf: Vec<XmlNode>, from: u64, to: u64, id: str, property: str) -> Option<str> {
+    for i in from..to {
+        if opf[i].name == "meta" && (attr_value(opf[i].attrs, "refines") ?? "").trim_matches("#") == id
+            && (attr_value(opf[i].attrs, "property") ?? "") == property {
+            return .Some(node_text(opf, i))
+        }
+    }
+    .None
+}
+
+priv fn non_empty(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+fn parse_number(s: str) -> Option<f64> { (try std.num.parse_f64(s.trim())).ok() }
+
+priv fn read_metadata(mut book: Epub, opf: Vec<XmlNode>) {
+    let .Some(root) = find_node(opf, "metadata", 0, opf.len()) else { return }
+    let to = opf[root].end
+    let from = root + 1
+    let m = Metadata {}
+    let cover = ""
+    for i in from..to {
+        if opf[i].name.is_empty() || opf[i].depth != opf[root].depth + 1 { continue }
+        let name: str = opf[i].name.clone()
+        let attrs = opf[i].attrs.clone()
+        let text = node_text(opf, i)
+        let id = attr_value(attrs, "id") ?? ""
+        if name == "title" && m.title.is_empty() { m.title = text.clone() }
+        if name == "creator" && !text.is_empty() {
+            let role = attr_value(attrs, "role")
+            if role.is_none() && !id.is_empty() { role = refinement(opf, from, to, id, "role") }
+            if (role ?? "aut") == "aut" { m.authors.push(text.clone()) }
+        }
+        if name == "publisher" { m.publisher = non_empty(text) }
+        if name == "language" && m.language.is_none() { m.language = .Some(text.clone()) }
+        if name == "date" && m.published.is_none() { m.published = .Some(text.clone()) }
+        if name == "description" { m.description = non_empty(text) }
+        if name == "subject" && !text.is_empty() { m.tags.push(text.clone()) }
+        if name == "identifier" {
+            if parse_identifier(attr_value(attrs, "scheme"), text) is .Some(found) { m.add_identifier(found.scheme, found.value) }
+        }
+        if name != "meta" { continue }
+        let key = attr_value(attrs, "name") ?? ""
+        let content = attr_value(attrs, "content")
+        if key == "cover" && content.is_some() {
+            cover = content ?? ""
+        } else if key == "calibre:series" && content.is_some() {
+            m.series = content
+        } else if key == "calibre:series_index" && content.is_some() {
+            m.series_index = parse_number(content ?? "")
+        } else if (attr_value(attrs, "property") ?? "") == "belongs-to-collection" && m.series.is_none() {
+            m.series = .Some(text)
+            if !id.is_empty() { m.series_index = parse_number(refinement(opf, from, to, id, "group-position") ?? "") }
+        }
+    }
+    book.metadata = m
+    book.cover_id = cover
+}
+
+/// Reads the manifest, spine and cover; returns the NCX id from the spine's `toc` attribute.
+priv fn read_manifest(mut book: Epub, opf: Vec<XmlNode>) -> str {
+    for n in opf {
+        if n.name != "item" { continue }
+        if attr_value(n.attrs, "id") is .Some(id) {
+            if attr_value(n.attrs, "href") is .Some(href) {
+                book.manifest.push(ManifestItem {
+                    id, href: percent_decode(href)
+                    media_type: attr_value(n.attrs, "media-type") ?? ""
+                    properties: attr_value(n.attrs, "properties") ?? ""
+                })
+            }
+        }
+    }
+    let ncx = ""
+    if find_node(opf, "spine", 0, opf.len()) is .Some(spine) {
+        ncx = attr_value(opf[spine].attrs, "toc") ?? ""
+        for i in (spine + 1)..opf[spine].end {
+            if opf[i].name == "itemref" && (attr_value(opf[i].attrs, "linear") ?? "") != "no" {
+                if attr_value(opf[i].attrs, "idref") is .Some(id) { book.spine.push(id) }
+            }
+        }
+    }
+    // The EPUB 3 cover, else the EPUB 2 one, else an image whose id or file name says "cover".
+    let marked = ""
+    let declared = ""
+    let guess = ""
+    for item in book.manifest {
+        if marked.is_empty() && has_word(item.properties, "cover-image") { marked = item.id.clone() }
+        if item.id == book.cover_id { declared = item.id.clone() }
+        if guess.is_empty() && item.media_type.starts_with("image/") && (item.id.lower().contains("cover") || item.href.lower().contains("cover")) {
+            guess = item.id.clone()
+        }
+    }
+    book.cover_id = if !marked.is_empty() { marked } else if !declared.is_empty() { declared } else { guess }
+    ncx
+}
+
+fn has_word(s: str, word: str) -> bool {
+    for w in collapse_whitespace(s).split(" ") { if w == word { return true } }
+    false
+}
+
+priv fn Epub.item(book: Epub, id: str) -> Option<u64> {
+    for i in 0..book.manifest.len() { if book.manifest[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Epub.item_text(book: Epub, href: str) -> str fails { Error } { read_entry_text(book.archive, "${book.base}$href")? }
+
+/// Chapter titles from the EPUB 3 nav document or the EPUB 2 NCX; none when neither can be read.
+priv fn read_toc(book: Epub, ncx_id: str) -> Vec<TocEntry> {
+    for item in book.manifest {
+        if has_word(item.properties, "nav") {
+            let .Ok(html) = (try book.item_text(item.href)) else { break }
+            return toc_from_nav(html, item.href)
+        }
+    }
+    let ncx = book.item(ncx_id)
+    if ncx.is_none() {
+        for i in 0..book.manifest.len() {
+            if ncx.is_none() && book.manifest[i].media_type == "application/x-dtbncx+xml" { ncx = .Some(i) }
+        }
+    }
+    let .Some(at) = ncx else { return [] }
+    let .Ok(text) = (try book.item_text(book.manifest[at].href)) else { return [] }
+    let .Ok(nodes) = (try parse_xml(text)) else { return [] }
+    let out: Vec<TocEntry> = []
+    for i in 0..nodes.len() {
+        if nodes[i].name != "navPoint" { continue }
+        let title = ""
+        if find_node(nodes, "text", i + 1, nodes[i].end) is .Some(t) { title = node_text(nodes, t) }
+        for k in (i + 1)..nodes[i].end {
+            if nodes[k].name == "content" && nodes[k].depth == nodes[i].depth + 1 {
+                push_toc(mut out, book.manifest[at].href, attr_value(nodes[k].attrs, "src") ?? "", title)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn push_toc(mut out: Vec<TocEntry>, from: str, href: str, title: str) {
+    if title.is_empty() || href.is_empty() { return }
+    let target = resolve_href(from, href)
+    let hash = target.find("#") ?? target.len()
+    let fragment = if hash < target.len() { target[(hash + 1)..].clone() } else { "" }
+    out.push(TocEntry { file: target[..hash].clone(), fragment, title: title.clone() })
+}
+
+/// The links of the `epub:type="toc"` nav (skipping page lists and landmarks), or of the first nav.
+priv fn toc_from_nav(html: str, from: str) -> Vec<TocEntry> {
+    let first: Vec<TocEntry> = []
+    let current: Vec<TocEntry> = []
+    let navs = 0u64
+    let is_toc = false
+    let depth = 0u64
+    let href: Option<str> = .None
+    let title = ""
+    let reader = HtmlReader { src: html.clone() }
+    while reader.next() is .Some(m) {
+        match m {
+            .Open { name, attrs, closed } => {
+                if name == "nav" && !closed {
+                    depth += 1
+                    if depth == 1 {
+                        navs += 1
+                        is_toc = false
+                        for a in attrs { if a.name.ends_with("type") && has_word(a.value, "toc") { is_toc = true } }
+                    }
+                }
+                if depth > 0 && name == "a" && !closed {
+                    href = attr_value(attrs, "href")
+                    title = ""
+                }
+            }
+            .Text(text) => if href.is_some() { title.push(text) }
+            .Close(name) => {
+                if name == "a" && href.is_some() {
+                    push_toc(mut current, from, href ?? "", collapse_whitespace(title))
+                    href = .None
+                }
+                if name == "nav" && depth > 0 {
+                    depth -= 1
+                    if depth == 0 {
+                        if is_toc { return current }
+                        if navs == 1 { first = std.mem.take(mut current) }
+                        current = []
+                    }
+                }
+            }
+        }
+    }
+    first
+}
+
+fn Epub.cover(book: Epub) -> Option<Cover> fails { Error } {
+    let .Some(i) = book.item(book.cover_id) else { return .None }
+    let media = book.manifest[i].media_type.clone()
+    let data = read_entry(book.archive, "${book.base}${book.manifest[i].href}")?
+    .Some(Cover { data, media_type: if media.is_empty() { "image/jpeg" } else { media } })
+}
+
+/// Spine documents converted to chapters, titled from the table of contents.
+fn Epub.document(book: Epub) -> Document fails { Error } {
+    let out = Document { title: book.metadata.title.clone() }
+    for id in book.spine {
+        let .Some(i) = book.item(id) else { continue }
+        if !book.manifest[i].media_type.contains("html") { continue }
+        let html = book.item_text(book.manifest[i].href)?
+        // An entry for the whole file titles its start; entries with a fragment split the file into chapters.
+        let title: Option<str> = .None
+        let anchors: Vec<Anchor> = []
+        for entry in book.toc {
+            if entry.file != book.manifest[i].href { continue }
+            if entry.fragment.is_empty() {
+                if title.is_none() { title = .Some(entry.title.clone()) }
+            } else if anchors.is_empty() && title.is_none() && starts_file(html, entry.fragment) {
+                title = .Some(entry.title.clone())
+            } else {
+                anchors.push(Anchor { id: entry.fragment.clone(), title: entry.title.clone() })
+            }
+        }
+        for c in move chapters_from_html(html, title, anchors) { if !c.blocks.is_empty() { out.chapters.push(c) } }
+    }
+    out
+}
+
+/// True when the element `id` comes before any text in the file, so the entry pointing at it is effectively a link to
+/// the whole file.
+priv fn starts_file(html: str, id: str) -> bool {
+    let body = html.find("<body") catch { NotFound { .. } => { return false } }
+    let double = html.find_from("id=\"$id\"", body) ?? html.len()
+    let single = html.find_from("id='$id'", body) ?? html.len()
+    let at = std.num.min(double, single)
+    if at == html.len() { return false }
+    let in_tag = false
+    for b in std.bytes.of_str(html[body..at]) {
+        if b == '<' { in_tag = true } else if b == '>' { in_tag = false } else if !in_tag && !std.text.is_ascii_space(b) { return false }
+    }
+    true
+}
+
+fn parse_identifier(scheme: Option<str>, raw: str) -> Option<Identifier> {
+    let text = raw.trim()
+    let lower = text.ascii_lower_str().clone()
+    for prefix in ["urn:isbn:", "isbn:"] {
+        if lower.starts_with(prefix) { return .Some(Identifier { scheme: "isbn", value: text[prefix.len()..].clone() }) }
+    }
+    if lower.starts_with("urn:uuid:") { return .Some(Identifier { scheme: "uuid", value: text[9..].clone() }) }
+    let .Some(name) = scheme else { return .None }
+    .Some(Identifier { scheme: name.ascii_lower_str().clone(), value: text })
+}
+
+/// Resolves `href` relative to the document at `from`, both relative to the package file's directory.
+fn resolve_href(from: str, href: str) -> str {
+    let parts = from.split("/")
+    let _ = parts.try_pop()
+    for seg in percent_decode(href).split("/") {
+        if seg == ".." {
+            let _ = parts.try_pop()
+        } else if seg != "." && !seg.is_empty() {
+            parts.push(seg.clone())
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+fn percent_decode(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < src.len() {
+        if src[i] == '%' && i + 2 < src.len() && std.text.is_ascii_hexdigit(src[i + 1]) && std.text.is_ascii_hexdigit(src[i + 2]) {
+            out.push_byte(hex_digit(src[i + 1]) * 16 + hex_digit(src[i + 2]))
+            i += 3
+        } else {
+            out.push_byte(src[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_digit(b: u8) -> u8 { if b <= '9' { b - '0' } else { (b | 32) - 'a' + 10 } }
+
+// ----- writing -------------------------------------------------------------------
+
+priv fn put(mut archive: zip.Archive, name: str, bytes: [u8], method: zip.Method) fails { Error } {
+    archive.put(name, bytes, method) catch { e => { fail Error.Malformed("EPUB: cannot store `$name`") } }
+}
+
+priv fn cover_extension(media_type: str) -> str {
+    if media_type == "image/png" { return "png" }
+    if media_type == "image/gif" { return "gif" }
+    if media_type == "image/webp" { return "webp" }
+    if media_type == "image/svg+xml" { return "svg" }
+    "jpg"
+}
+
+/// Writes a minimal, valid EPUB 3 (with an EPUB 2 NCX for older readers).
+fn write_epub(path: str, m: Metadata, chapters: Vec<Chapter>, cover: Option<Cover>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let archive = zip.Archive.new()
+    // The mimetype entry must come first and be uncompressed.
+    put(mut archive, "mimetype", "application/epub+zip", .Stored)?
+    put(mut archive, "META-INF/container.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n  <rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>\n</container>", .Deflated)?
+
+    let uid = escape_xml(m.identifier("uuid") ?? pseudo_uuid(m))
+    let title = escape_xml(m.title)
+    let manifest = ""
+    let spine = ""
+    let nav = ""
+    let ncx = ""
+    for i in 0..chapters.len() {
+        let n = i + 1
+        let name = "chapter"
+        push_padded(mut name, n, 3)
+        name.push(".xhtml")
+        let t = escape_xml(chapters[i].display_title() ?? "Chapter $n")
+        put(mut archive, "OEBPS/$name", chapter_xhtml(t, chapters[i]), .Deflated)?
+        manifest.push("    <item id=\"c$i\" href=\"$name\" media-type=\"application/xhtml+xml\"/>\n")
+        spine.push("    <itemref idref=\"c$i\"/>\n")
+        nav.push("      <li><a href=\"$name\">$t</a></li>\n")
+        ncx.push("    <navPoint id=\"n$i\" playOrder=\"$n\"><navLabel><text>$t</text></navLabel><content src=\"$name\"/></navPoint>\n")
+    }
+    let cover_meta = ""
+    if cover is .Some(c) {
+        let name = "cover.${cover_extension(c.media_type)}"
+        put(mut archive, "OEBPS/$name", c.data, .Stored)?
+        manifest.push("    <item id=\"cover-image\" href=\"$name\" media-type=\"${escape_xml(c.media_type)}\" properties=\"cover-image\"/>\n")
+        cover_meta = "    <meta name=\"cover\" content=\"cover-image\"/>\n"
+    }
+
+    let dc = "    <dc:identifier id=\"uid\">urn:uuid:$uid</dc:identifier>\n    <dc:title>$title</dc:title>\n    <dc:language>${escape_xml(m.language ?? "en")}</dc:language>\n"
+    for a in m.authors { dc.push("    <dc:creator>${escape_xml(a)}</dc:creator>\n") }
+    if m.publisher is .Some(v) { dc.push("    <dc:publisher>${escape_xml(v)}</dc:publisher>\n") }
+    if m.description is .Some(v) { dc.push("    <dc:description>${escape_xml(v)}</dc:description>\n") }
+    if m.published is .Some(v) { dc.push("    <dc:date>${escape_xml(v)}</dc:date>\n") }
+    for tag in m.tags { dc.push("    <dc:subject>${escape_xml(tag)}</dc:subject>\n") }
+    if m.identifier("isbn") is .Some(isbn) { dc.push("    <dc:identifier>urn:isbn:${escape_xml(isbn)}</dc:identifier>\n") }
+    if m.series is .Some(series) {
+        dc.push("    <meta name=\"calibre:series\" content=\"${escape_xml(series)}\"/>\n")
+        if m.series_index is .Some(index) { dc.push("    <meta name=\"calibre:series_index\" content=\"${number_text(index)}\"/>\n") }
+    }
+    let modified = calibre_timestamp(std.sys.Clock.wall())
+    let stamp = "${modified[..10]}T${modified[11..19]}Z"
+    put(mut archive, "OEBPS/content.opf", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"uid\">\n  <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n$dc    <meta property=\"dcterms:modified\">$stamp</meta>\n$cover_meta  </metadata>\n  <manifest>\n    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n    <item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n$manifest  </manifest>\n  <spine toc=\"ncx\">\n$spine  </spine>\n</package>\n", .Deflated)?
+    put(mut archive, "OEBPS/nav.xhtml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\">\n<head><title>Contents</title></head>\n<body>\n  <nav epub:type=\"toc\"><ol>\n$nav  </ol></nav>\n</body>\n</html>\n", .Deflated)?
+    put(mut archive, "OEBPS/toc.ncx", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n  <head><meta name=\"dtb:uid\" content=\"urn:uuid:$uid\"/></head>\n  <docTitle><text>$title</text></docTitle>\n  <navMap>\n$ncx  </navMap>\n</ncx>\n", .Deflated)?
+    write_file(path, archive.to_bytes())?
+}
+
+/// A series index without needless decimals: `2`, `2.5`.
+fn number_text(x: f64) -> str {
+    let out = ""
+    out.push_f64_trimmed(x, 4)
+    out
+}
+
+priv fn chapter_xhtml(title: str, c: Chapter) -> str {
+    let body = ""
+    for block in c.blocks {
+        body.push("  ")
+        match block {
+            .Heading { level, text } => {
+                let l = std.num.clamp(level, 1, 6)
+                body.push("<h$l>${escape_xml(text)}</h$l>")
+            }
+            .Paragraph(t) => body.push("<p>${escape_xml(t).replace("\n", "<br/>")}</p>")
+            .Quote(t) => body.push("<blockquote><p>${escape_xml(t).replace("\n", "<br/>")}</p></blockquote>")
+            .Preformatted(t) => body.push("<pre>${escape_xml(t)}</pre>")
+            .Separator => body.push("<hr/>")
+        }
+        body.push("\n")
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head><title>$title</title></head>\n<body>\n$body</body>\n</html>\n"
+}
+
+/// A UUID-shaped id derived from title and authors, so converting the same book again yields the same identifier.
+priv fn pseudo_uuid(m: Metadata) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str("${m.title}\n${std.text.join(m.authors, "\n")}"))
+    let raw: Vec<u8> = []
+    for i in 0..16u64 { raw.push(digest[i]) }
+    let hex = std.text.to_hex(raw)
+    "${hex[..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+}

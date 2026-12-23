@@ -1,0 +1,68 @@
+namespace nalanda
+
+// File access that fails with [[Error]].
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read(path) catch { e => { fail io_error(e) } }
+}
+
+fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write(path, bytes) catch { e => { fail io_error(e) } }
+}
+
+fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = read_file(from)?
+    write_file(to, bytes)?
+}
+
+fn rename_file(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.rename(from, to) catch { e => { fail io_error(e) } }
+}
+
+fn make_dirs(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(path) catch { e => { fail io_error(e) } }
+}
+
+/// Removes a file if it is there; a file that stays is only clutter.
+fn discard_file(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// The size of the file at `path`, following symbolic links.
+fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => { fail io_error(e) } }
+    stat.len
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { return false }
+    stat.kind is .File
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { return false }
+    stat.kind is .Dir
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+priv fn xdg_dir(variable: str, fallback: str) -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var(variable) ?? ""
+    if set.starts_with("/") { return set }
+    let home = home_dir()
+    if home.is_empty() { "" } else { "$home/$fallback" }
+}
+
+/// `$XDG_DATA_HOME` and `$XDG_CONFIG_HOME`, or their defaults; empty without a home folder.
+fn data_home() -> str needs { std.sys.Env } { xdg_dir("XDG_DATA_HOME", ".local/share") }
+pub fn config_home() -> str needs { std.sys.Env } { xdg_dir("XDG_CONFIG_HOME", ".config") }
+
+/// Runs a program to completion; a failure carries the last lines it wrote to stderr.
+fn run_tool(program: str, args: Vec<str>) needs { std.sys.Process } fails { Error } {
+    let command = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let out = std.sys.Process.run_status(command) catch { e => { fail io_error(e) } }
+    if out.status == std.sys.Exit.Code(0) { return }
+    let lines = out.stderr.trim_end().lines()
+    let from = if lines.len() > 5 { lines.len() - 5 } else { 0 }
+    fail .Convert("${file_name(program)} failed: ${std.text.join(lines.slice(from, lines.len()), "\n")}")
+}

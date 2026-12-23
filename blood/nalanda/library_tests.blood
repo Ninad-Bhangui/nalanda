@@ -1,0 +1,273 @@
+namespace nalanda
+
+// The fixtures are the Rust crate's own, so both apps are held to the same rows. Tests run from `blood/`.
+const FIXTURES: str = "../crates/nalanda-library/src"
+
+priv fn solid(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for _ in 0..(w * h) { pixels.push_bytes([10, 120, 40, 255]) }
+    image.Image { w, h, pixels }
+}
+
+priv fn write_test_epub(path: str, m: Metadata) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let jpeg = image.jpeg_encode(solid(2, 3), 90) ?? []
+    write_epub(path, m, [Chapter { title: .Some("One"), blocks: [.Paragraph("Hello")] }], .Some(Cover { data: jpeg, media_type: "image/jpeg" }))?
+}
+
+priv fn titles(lib: Library, query: str, sort: SortBy) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let names: Vec<str> = []
+    for b in lib.list(query, sort)? { names.push(b.metadata.title.clone()) }
+    std.text.join(names, ", ")
+}
+
+priv fn count(lib: Library, sql: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(lib.catalog_file(), false)?
+    defer bsqlite.Database.close(move db)
+    query_int(mut db, sql, [])? ?? -1
+}
+
+/// A calibre library holding the rows calibre 6.13's `calibredb` wrote for four books. Files are not needed to read it.
+priv fn calibre_fixture(root: str) needs { Machine } fails { Error } {
+    make_dirs(root)?
+    let path = "$root/metadata.db"
+    create_catalog(path)?
+    let rows = std.text.from_utf8_lossy(read_file("$FIXTURES/tests_calibre_fixture.sql")?)
+    write_catalog(path, root, "") { mut db => fill_fixture(mut db, rows)? }?
+}
+
+priv fn fill_fixture(mut db: bsqlite.Database, rows: str) needs { std.sys.Fs } fails { Error } {
+    exec(mut db, "DELETE FROM library_id")?
+    exec(mut db, rows)?
+}
+
+test "the schema is the Rust app's" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("$FIXTURES/calibre_schema.sql")? == CALIBRE_SCHEMA }
+}
+
+test "add, list, search, update and remove" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let src = "${dir.path()}/src"
+        let root = "${dir.path()}/library"
+        make_dirs(src)?
+        let lib = Library.open(root, "")?
+        write_test_epub("$src/e.epub", Metadata { title: "Emma", authors: ["Jane Austen"], tags: ["Classic"] })?
+        write_test_epub("$src/h.epub", Metadata { title: "The Hobbit", authors: ["J.R.R. Tolkien"], tags: ["Fantasy"] })?
+        let a = lib.add_book("$src/e.epub")?
+        let b = lib.add_book("$src/h.epub")?
+
+        // Stored with calibre-style layout and the extracted cover.
+        assert a.formats == [FormatFile { format: .Epub, size: file_size("$src/e.epub")? }]
+        assert a.has_cover
+        assert lib.format_path(a.id, .Epub)? == "$root/Jane Austen/Emma (${a.id})/Emma - Jane Austen.epub"
+        assert is_file(lib.cover_path(a.id)? ?? "")
+
+        // Author sort uses "Last, First": "Austen" < "Tolkien" although "J.R.R." < "Jane".
+        assert titles(lib, "", .Title)? == "Emma, The Hobbit"
+        assert titles(lib, "", .Author)? == "Emma, The Hobbit"
+        assert titles(lib, "", .RecentlyAdded)? == "The Hobbit, Emma"
+
+        // Every term must match some field, whatever its case; SQL wildcards are literal.
+        assert titles(lib, "tolkien hob", .Title)? == "The Hobbit"
+        assert titles(lib, "CLASSIC", .Title)? == "Emma"
+        assert titles(lib, "austen hobbit", .Title)? == ""
+        assert titles(lib, "%", .Title)? == ""
+
+        let m = b.metadata.clone()
+        m.series = .Some("Middle-earth")
+        m.series_index = .Some(1.0)
+        assert lib.update_metadata(b.id, m)?.metadata == m
+        assert titles(lib, "middle", .Title)? == "The Hobbit"
+
+        lib.remove_book(a.id)?
+        // The empty author folder goes too.
+        assert !std.sys.Fs.exists("$root/Jane Austen")?
+        assert (try lib.get(a.id)).err() == Option.Some(Error.NotFound(a.id))
+        assert lib.list("", .Title)?.len() == 1
+    }
+}
+
+test "a failed import leaves nothing behind" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let lib = Library.open("${dir.path()}/library", "")?
+        write_file("${dir.path()}/broken.epub", std.bytes.of_str("not a zip"))?
+        assert (try lib.add_book("${dir.path()}/broken.epub")).is_err()
+        assert lib.list("", .Title)?.is_empty()
+    }
+}
+
+test "sanitize makes safe path components" {
+    assert sanitize("AC/DC: Live?") == "AC_DC_ Live_"
+    assert sanitize("  ..hidden. ") == "_..hidden"
+    assert sanitize("") == "_"
+}
+
+test "reads a calibre library" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/library"
+        calibre_fixture(root)?
+        let lib = Library.open(root, "")?
+        let omens = lib.get(3)?
+        assert omens.metadata == Metadata {
+            title: "Good Omens"
+            // Calibre keeps authors in link order, not alphabetical.
+            authors: ["Terry Pratchett", "Neil Gaiman"]
+            series: .Some("Discworld-ish"), series_index: .Some(2.5), publisher: .Some("Gollancz"), language: .Some("eng")
+            published: .Some("1990-05-02"), description: .Some("<p>Apocalypse <b>comedy</b></p>"), tags: ["Fantasy", "Humour"]
+            identifiers: [Identifier { scheme: "goodreads", value: "12067" }, Identifier { scheme: "isbn", value: "9780575048003" }]
+        }
+        assert omens.has_cover
+        assert calibre_timestamp(omens.added) == "2026-10-16 08:28:35.115527+00:00"
+
+        // Unknown formats (DJVU) are hidden.
+        let emma = lib.get(2)?
+        assert emma.formats == [FormatFile { format: .Epub, size: 1140 }, FormatFile { format: .Kepub, size: 1140 }]
+        assert emma.metadata.published.is_none() && emma.metadata.series_index.is_none()
+        assert lib.format_path(2, .Kepub)? == "$root/Jane Austen/Emma (2)/Emma - Jane Austen.kepub"
+        assert lib.cover_path(2)? == Option.Some("$root/Jane Austen/Emma (2)/cover.jpg")
+        assert lib.cover_path(4)?.is_none()
+        assert (try lib.format_path(3, .Pdf)).err() == Option.Some(Error.MissingFormat { id: 3, format: .Pdf })
+        // The first language in calibre's order.
+        assert lib.get(1)?.metadata.language == Option.Some("deu")
+
+        assert titles(lib, "", .Title)? == "Emma, Good Omens, The Hobbit, The Masnavi"
+        assert titles(lib, "", .Author)? == "Emma, Good Omens, The Masnavi, The Hobbit"
+        assert titles(lib, "", .RecentlyAdded)? == "The Masnavi, Good Omens, Emma, The Hobbit"
+        // Search covers every author, series and tag, not just the first.
+        assert titles(lib, "gaiman", .Title)? == "Good Omens"
+        assert titles(lib, "fantasy", .Title)? == "Good Omens, The Hobbit"
+        assert titles(lib, "discworld humour", .Title)? == "Good Omens"
+    }
+}
+
+test "writes a calibre library" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/library"
+        let backups = "${dir.path()}/backups"
+        calibre_fixture(root)?
+        let lib = Library.open(root, backups)?
+        let schema = "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
+        let triggers = count(lib, schema)?
+
+        // Import: calibre's ASCII folder and file names, a PNG cover stored as cover.jpg.
+        let png = image.png_encode(solid(4, 6))?
+        let solaris = Metadata { title: "Solaris", authors: ["Stanisław Lem"], language: .Some("pl") }
+        write_epub("${dir.path()}/solaris.epub", solaris, [Chapter { blocks: [.Paragraph("Ocean")] }], .Some(Cover { data: png, media_type: "image/png" }))?
+        let book = lib.add_book("${dir.path()}/solaris.epub")?
+        assert book.id == 5 && book.metadata.language == Option.Some("pol")
+        assert lib.format_path(5, .Epub)? == "$root/Stanislaw Lem/Solaris (5)/Solaris - Stanislaw Lem.epub"
+        let cover = read_file(lib.cover_path(5)? ?? "")?
+        assert cover[0] == 0xff && cover[1] == 0xd8 && cover[2] == 0xff
+        assert count(lib, "SELECT count(*) FROM books WHERE id = 5 AND sort = 'Solaris' AND length(uuid) = 36")? == 1
+        assert count(lib, schema)? == triggers
+
+        // The catalog as it was before Nalanda's first write is kept.
+        let before = Library { root: backups.clone() }
+        rename_file("$backups/d4e62f61-72e6-403a-8a93-6ff9e140597f.db", "$backups/metadata.db")?
+        assert before.list("", .Title)?.len() == 4
+
+        // Edit: drop an author, change tags, series and language, set a date.
+        let m = lib.get(3)?.metadata.clone()
+        m.authors = ["Terry Pratchett"]
+        m.tags = ["Humour", "Satire"]
+        m.series = .None
+        m.language = .Some("en-GB")
+        m.published = .Some("1990-05-01")
+        m.description = .None
+        let updated = lib.update_metadata(3, m)?
+        m.series_index = .None
+        m.language = .Some("eng")
+        assert updated.metadata == m
+        // Unused authors, tags and series are removed, as calibre does, and changed books are marked for calibre.
+        assert count(lib, "SELECT count(*) FROM authors WHERE name = 'Neil Gaiman'")? == 0
+        assert count(lib, "SELECT count(*) FROM tags WHERE name = 'Fantasy'")? == 1
+        assert count(lib, "SELECT count(*) FROM series")? == 0
+        assert count(lib, "SELECT count(*) FROM comments WHERE book = 3")? == 0
+        assert count(lib, "SELECT count(*) FROM metadata_dirtied WHERE book IN (3, 5)")? == 2
+        // Setting the first language keeps calibre's other languages.
+        let hobbit = lib.get(1)?.metadata.clone()
+        hobbit.language = .Some("eng")
+        hobbit.title = "A Hobbit"
+        let _ = lib.update_metadata(1, hobbit)?
+        assert count(lib, "SELECT count(*) FROM books_languages_link WHERE book = 1")? == 2
+        assert count(lib, "SELECT count(*) FROM books WHERE id = 1 AND sort = 'Hobbit, A'")? == 1
+        assert lib.get(1)?.metadata.language == Option.Some("eng")
+
+        // Replacing a format after a title change moves it to the new name.
+        let txt_file = "${dir.path()}/s.txt"
+        write_file(txt_file, std.bytes.of_str("ocean"))?
+        lib.add_format(5, txt_file, .Txt)?
+        let old_txt = lib.format_path(5, .Txt)?
+        let renamed = lib.get(5)?.metadata.clone()
+        renamed.title = "Solaris: A Novel"
+        let _ = lib.update_metadata(5, renamed)?
+        lib.add_format(5, txt_file, .Txt)?
+        let new_txt = lib.format_path(5, .Txt)?
+        assert file_name(new_txt) == "Solaris_ A Novel - Stanislaw Lem.txt"
+        assert is_file(new_txt) && !is_file(old_txt)
+
+        lib.remove_book(5)?
+        assert !std.sys.Fs.exists("$root/Stanislaw Lem")?
+        assert count(lib, "SELECT count(*) FROM data WHERE book = 5")? == 0
+        assert count(lib, "SELECT count(*) FROM languages WHERE lang_code = 'pol'")? == 0
+        assert count(lib, schema)? == triggers
+        assert lib.list("", .Title)?.len() == 4
+    }
+}
+
+test "converts a Nalanda 0.0.1 library" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/library"
+        let solaris = "$root/Stanisław Lem/Solaris (1)"
+        let walden = "$root/Unknown/Walden (2)"
+        make_dirs(solaris)?
+        make_dirs(walden)?
+        {
+            let old = open_catalog("$root/nalanda.db", true)?
+            defer bsqlite.Database.close(move old)
+            exec(mut old, "PRAGMA journal_mode = WAL")?
+            exec(mut old, std.sys.Fs.read_text("$FIXTURES/tests_nalanda_0_0_1_fixture.sql")?)?
+        }
+        write_file("$solaris/Solaris - Stanisław Lem.epub", std.bytes.of_str("epub"))?
+        write_file("$solaris/Solaris - Stanisław Lem.kepub.epub", std.bytes.of_str("kepub"))?
+        write_file("$solaris/cover.png", image.png_encode(solid(3, 4))?)?
+        write_file("$walden/Walden - Unknown.txt", std.bytes.of_str("woods"))?
+
+        let lib = Library.open(root, "${dir.path()}/backups")?
+        // Only calibre's catalog stays in the library; the old one moves to the backups.
+        let top: Vec<str> = []
+        for e in std.sys.Fs.list(root)? { top.push(e.name.clone()) }
+        assert std.text.join(top, ", ") == "Stanisław Lem, Unknown, metadata.db"
+        let kept = std.sys.Fs.list("${dir.path()}/backups")?
+        assert kept.len() == 1 && kept[0].name.ends_with(".nalanda-0.0.1.db")
+
+        // Same ids, folders, metadata and dates; files renamed to calibre's conventions.
+        let book = lib.get(1)?
+        assert book.metadata.authors == ["Stanisław Lem"] && book.metadata.language == Option.Some("pol")
+        assert calibre_timestamp(book.added) == "2026-10-16 08:46:35.589422+00:00"
+        let kepub = lib.format_path(1, .Kepub)?
+        assert kepub == "$solaris/Solaris - Stanisław Lem.kepub"
+        assert std.sys.Fs.read_text(kepub)? == "kepub"
+        assert lib.cover_path(1)? == Option.Some("$solaris/cover.jpg")
+        assert is_file("$solaris/cover.jpg") && !is_file("$solaris/cover.png")
+        assert lib.get(2)?.metadata == Metadata {
+            title: "Walden", authors: ["Henry David Thoreau"], series: .Some("Essays"), series_index: .Some(1.0)
+            publisher: .Some("Ticknor"), language: .Some("eng"), published: .Some("1854-08-09")
+            description: .Some("Life in the woods."), tags: ["Nature", "Philosophy"]
+            identifiers: [Identifier { scheme: "isbn", value: "9780486284958" }]
+        }
+        assert std.sys.Fs.read_text(lib.format_path(2, .Txt)?)? == "woods"
+        // New books continue after the converted ids.
+        write_test_epub("${dir.path()}/e.epub", Metadata { title: "Emma", authors: ["Jane Austen"] })?
+        assert lib.add_book("${dir.path()}/e.epub")?.id == 3
+    }
+}

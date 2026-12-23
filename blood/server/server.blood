@@ -1,0 +1,294 @@
+namespace nalanda_server
+
+// HTTP API over a [[nalanda.Library]].
+//
+// | Method   | Path                            | Purpose                             |
+// | -------- | ------------------------------- | ----------------------------------- |
+// | `GET`    | `/api/books?q=&sort=`           | list / search books                 |
+// | `POST`   | `/api/books`                    | upload (multipart `file`)           |
+// | `GET`    | `/api/books/{id}`               | book details                        |
+// | `PATCH`  | `/api/books/{id}`               | replace metadata (JSON)             |
+// | `DELETE` | `/api/books/{id}`               | remove book                         |
+// | `GET`    | `/api/books/{id}/cover`         | cover image                         |
+// | `GET`    | `/api/books/{id}/formats/{fmt}` | download a format                   |
+// | `POST`   | `/api/books/{id}/convert`       | convert (`{"to":…,"from":…}`)       |
+// | `GET`    | `/opds`                         | OPDS 1.2 catalog                    |
+
+const LIST: u32 = 1
+const UPLOAD: u32 = 2
+const GET: u32 = 3
+const UPDATE: u32 = 4
+const DELETE: u32 = 5
+const COVER: u32 = 6
+const DOWNLOAD: u32 = 7
+const CONVERT: u32 = 8
+const OPDS: u32 = 9
+
+/// The largest upload, and the largest file a download can carry.
+const MAX_BODY: u64 = 536870912
+
+/// A request that can't be answered: its status and the reason sent back.
+struct Refusal { status: u16, why: str }
+
+priv fn refusal(e: nalanda.Error) -> Refusal {
+    let status: u16 = match e {
+        .NotFound(_) => 404
+        .MissingFormat { .. } => 404
+        .Cover(_) => 422
+        .Malformed(_) => 422
+        .Unsupported(_) => 422
+        _ => 500
+    }
+    Refusal { status, why: e.message() }
+}
+
+/// What requests are answered from. `temp` is where uploads wait to be imported.
+pub struct Api { lib: nalanda.Library, converters: nalanda.Converters, temp: str }
+
+pub fn Api.new(lib: nalanda.Library, converters: nalanda.Converters) -> Api needs { std.sys.Env } {
+    let temp = std.sys.Env.var("TMPDIR") ?? ""
+    Api { lib: lib.clone(), converters: converters.clone(), temp: if temp.is_empty() { "/tmp" } else { temp } }
+}
+
+bundle Needs = { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+
+/// Registers the routes; every one runs on a worker, because every one touches the disk.
+fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let small = http.BodyPlan.Worker { max_bytes: .Some(1048576) }
+    b.add_with_plan(.Get, "/api/books", LIST, small)?
+    b.add_with_plan(.Post, "/api/books", UPLOAD, .Worker { max_bytes: .Some(MAX_BODY) })?
+    b.add_with_plan(.Get, "/api/books/{id}", GET, small)?
+    b.add_with_plan(.Patch, "/api/books/{id}", UPDATE, small)?
+    b.add_with_plan(.Delete, "/api/books/{id}", DELETE, small)?
+    b.add_with_plan(.Get, "/api/books/{id}/cover", COVER, small)?
+    b.add_with_plan(.Get, "/api/books/{id}/formats/{format}", DOWNLOAD, small)?
+    b.add_with_plan(.Post, "/api/books/{id}/convert", CONVERT, small)?
+    b.add_with_plan(.Get, "/opds", OPDS, small)?
+}
+
+/// The server's own thread: it only answers requests that match no route.
+layer Routes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.Response.status(meta.match_status))
+    }
+}
+
+layer Books(api: Api): http.WorkerHandler needs { Needs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(answer(api, meta.route_id, req))
+    }
+}
+
+fn answer(api: Api, route: u32, req: http.Request) -> http.Response needs { Needs } {
+    match move (try respond(api, route, req)) {
+        .Ok(r) => move r
+        .Err(e) => http.Response.json(e.status, ErrorJson { error: e.why })
+    }
+}
+
+priv fn respond(api: Api, route: u32, req: http.Request) -> http.Response needs { Needs } fails { Refusal } {
+    try {
+        if route == LIST {
+            let query = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+            let sort: nalanda.SortBy = match http.Form.get_cloned(query, "sort") ?? "" {
+                "title" => .Title
+                "author" => .Author
+                _ => .RecentlyAdded
+            }
+            let out: Vec<BookJson> = []
+            for b in api.lib.list(http.Form.get_cloned(query, "q") ?? "", sort)? { out.push(BookJson.of(b)) }
+            return http.Response.json(200, out)
+        }
+        if route == OPDS {
+            let query = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+            let feed = acquisition_feed(api.lib.list(http.Form.get_cloned(query, "q") ?? "", .RecentlyAdded)?)
+            return http.Response.text(200, feed).with_content_type("application/atom+xml;profile=opds-catalog;kind=acquisition")
+        }
+        if route == UPLOAD { return upload(api, req)? }
+        let id = std.text.parse_i64(req.param(0) ?? "")?
+        if route == GET { return http.Response.json(200, BookJson.of(api.lib.get(id)?)) }
+        if route == UPDATE {
+            let given: MetadataJson = std.json.decode_bytes(req.body_bytes())?
+            return http.Response.json(200, BookJson.of(api.lib.update_metadata(id, given.metadata())?))
+        }
+        if route == DELETE {
+            api.lib.remove_book(id)?
+            return http.Response.no_content()
+        }
+        if route == COVER {
+            let .Some(path) = api.lib.cover_path(id)? else { fail Refusal { status: 404, why: "book $id has no cover" } }
+            return send_file(path, "image/jpeg")?
+        }
+        if route == DOWNLOAD {
+            let name = req.param(1) ?? ""
+            let .Some(format) = nalanda.Format.parse(name) else { fail Refusal { status: 400, why: "unknown ebook format `$name`" } }
+            let path = api.lib.format_path(id, format)?
+            return send_file(path, format.mime())?.with_header("Content-Disposition", disposition(nalanda.file_name(path)))
+        }
+        let wanted: ConvertJson = std.json.decode_bytes(req.body_bytes())?
+        let .Some(to) = nalanda.Format.parse(wanted.to) else { fail Refusal { status: 422, why: "unknown ebook format `${wanted.to}`" } }
+        let from: Option<nalanda.Format> = .None
+        if wanted.from is .Some(name) {
+            from = nalanda.Format.parse(name)
+            if from.is_none() { fail Refusal { status: 422, why: "unknown ebook format `$name`" } }
+        }
+        let _ = nalanda.convert_library_book(api.lib, api.converters, id, to, from)?
+        http.Response.json(200, BookJson.of(api.lib.get(id)?))
+    } catch {
+        Refusal { status, why } => fail Refusal { status, why }
+        std.json.Bad { .. } => fail Refusal { status: 422, why: "the request body is not the expected JSON" }
+        std.Malformed { .. } => fail Refusal { status: 400, why: "a book id is a number" }
+        std.Overflow { .. } => fail Refusal { status: 400, why: "a book id is a number" }
+        e => fail refusal(e)
+    }
+}
+
+priv fn send_file(path: str, content_type: str) -> http.Response needs { std.sys.Fs } fails { Refusal } {
+    let bytes = std.sys.Fs.read(path) catch { e => { fail Refusal { status: 404, why: nalanda.io_error(e).message() } } }
+    http.Response.bytes(200, move bytes).with_content_type(content_type)
+}
+
+/// A download's name: an ASCII fallback plus the RFC 5987 UTF-8 form.
+priv fn disposition(name: str) -> str {
+    let ascii = ""
+    for c in name.chars() {
+        if c == '"' { continue }
+        if c >= 32 && c < 127 { ascii.push_scalar(c) } else { ascii.push("_") }
+    }
+    let encoded = ""
+    for b in std.bytes.of_str(name) {
+        let plain = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '.' || b == '_'
+        if plain { encoded.push_scalar(b.to_u32()) } else { encoded.push("%${std.text.fmt_hex_u64(b.to_u64(), 2).ascii_upper_str()}") }
+    }
+    "attachment; filename=\"$ascii\"; filename*=UTF-8''$encoded"
+}
+
+// ----- upload --------------------------------------------------------------------
+
+priv fn upload(api: Api, req: http.Request) -> http.Response needs { Needs } fails { Refusal, nalanda.Error } {
+    let .Some(boundary) = multipart_boundary(req.header("Content-Type") ?? "") else { fail Refusal { status: 400, why: "expected a multipart/form-data body" } }
+    let body = req.body_bytes()
+    let .Some(part) = file_part(body, boundary) else { fail Refusal { status: 400, why: "missing multipart field `file`" } }
+    // Browsers on Windows have sent whole paths.
+    let name = nalanda.file_name(part.file_name.replace("\\", "/"))
+    if nalanda.Format.from_path(name).is_none() {
+        fail Refusal { status: 400, why: "`file` needs a file name with an ebook extension" }
+    }
+    let dir = "${api.temp}/nalanda-${nalanda.new_uuid()?}"
+    std.sys.Fs.make_dir_all(dir) catch { e => { fail nalanda.io_error(e) } }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.write("$dir/$name", std.slice.to_vec(body[part.from..part.to])) catch { e => { fail nalanda.io_error(e) } }
+    http.Response.json(201, BookJson.of(api.lib.add_book("$dir/$name")?))
+}
+
+/// The `file` field of a form: the name it was sent under and where its bytes are in the body.
+@derive(Eq, Show)
+struct FilePart { file_name: str, from: u64, to: u64 }
+
+fn multipart_boundary(content_type: str) -> Option<str> {
+    if !content_type.ascii_lower_str().starts_with("multipart/form-data") { return .None }
+    parameter(content_type, "boundary")
+}
+
+/// The value of `; name=value` or `; name="value"` in a header.
+fn parameter(header: str, name: str) -> Option<str> {
+    let at = 0u64
+    let start = 0u64
+    let quoted = false
+    let bytes = std.bytes.of_str("$header;")
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '"' && (at == 0 || bytes[at - 1] != 92) { quoted = !quoted }
+        if b == ';' && !quoted {
+            let part = header[start..at].clone().trim()
+            start = at + 1
+            let eq = part.find("=") ?? part.len()
+            if eq < part.len() && part[..eq].clone().ascii_lower_str() == name {
+                let value = part[(eq + 1)..].clone()
+                if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                    value = value[1..(value.len() - 1)].clone().replace("\\\"", "\"")
+                }
+                return if value.is_empty() { .None } else { .Some(value) }
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Finds the first `file` field of a `multipart/form-data` body (RFC 7578).
+fn file_part(body: [u8], boundary: str) -> Option<FilePart> {
+    let open = "--$boundary\r\n"
+    let next = "\r\n--$boundary"
+    if !std.bytes.starts_with(body, open) {
+        return .None
+    }
+    let at = open.len()
+    loop {
+        let head_end = std.bytes.find(body, at, body.len(), "\r\n\r\n")
+        if head_end >= body.len() { return .None }
+        let from = head_end + 4
+        // An empty field's delimiter shares the blank line's CRLF.
+        let to = std.bytes.find(body, head_end + 2, body.len(), next)
+        if to >= body.len() { return .None }
+        for line in std.text.from_utf8_lossy(body[at..head_end]).split("\r\n") {
+            if !line.ascii_lower_str().starts_with("content-disposition:") { continue }
+            if parameter(line, "name") != Option.Some("file") { continue }
+            return .Some(FilePart { file_name: parameter(line, "filename") ?? "", from: std.num.min(from, to), to })
+        }
+        at = to + next.len()
+        if at + 2 > body.len() || body[at] != 13 { return .None }
+        at += 2
+    }
+}
+
+// ----- running -------------------------------------------------------------------
+
+/// Listens on `address` (`127.0.0.1:8083`). Loopback is the default everywhere because the API has no authentication.
+pub fn bind(address: str) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { nalanda.Error } {
+    let colon = address.rfind(":") ?? 0
+    let port = (try std.text.parse_u64(address[(std.num.min(colon + 1, address.len()))..])).ok()
+    let ip = http.parse_ip(address[..colon])
+    match (ip, port) {
+        (.Some(.V4 { addr }), .Some(p)) if p < 65536 => {
+            // A large upload over Wi-Fi has to arrive within `idle_ms`.
+            let config = http.ServerConfig { addr, port: p.to_u16(), config: http.Config { max_body: MAX_BODY, idle_ms: 600000 }, drain_ms: 1000 }
+            http.BoundServer.bind(move config) catch { e => { fail .Io("can't listen on $address: ${nalanda.io_error(e).message()}") } }
+        }
+        _ => fail .Io("`$address` is not an IPv4 address and port")
+    }
+}
+
+bundle Net = { std.sys.Net, std.sys.Poll }
+
+/// Answers requests until the server's handle shuts it down.
+pub fn serve(move srv: http.BoundServer, api: Api) needs { Needs, Net, std.tasks.Tasks } fails { nalanda.Error } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { max_response_bytes: MAX_BODY }) catch {
+        _ => {
+            http.BoundServer.close(move srv)
+            fail .Io("no threads left for the server")
+        }
+    }
+    defer http.WorkerPool.release(move pool)
+    provide { http.SseHub.None, Books(api) } {
+        scope {
+            let workers = fork { pool.run() }
+            defer pool.close()
+            let fault = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Routes, http.Ticker.None, http.PipeLane.None } {
+                    try {
+                        srv.run()?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "$kind"
+                        _ => "two routes conflict"
+                    }
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            if !fault.is_empty() { fail .Io("the server stopped: $fault") }
+        }
+    }
+}

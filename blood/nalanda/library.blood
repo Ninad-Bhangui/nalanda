@@ -1,0 +1,261 @@
+namespace nalanda
+
+// A Nalanda library is a calibre library: a folder holding calibre's catalog, `metadata.db`, and one folder per book.
+//
+//     <root>/metadata.db                      calibre's catalog (SQLite)
+//     <root>/<Author>/<Title> (<id>)/         one folder per book
+//         <Title> - <Author>.<ext>            one file per format
+//         cover.jpg
+//         metadata.opf                        calibre's per-book backup
+//
+// Existing calibre libraries open in place, and calibre can open libraries Nalanda creates. Libraries from Nalanda
+// 0.0.1 (with `nalanda.db`) are converted on first open; see legacy.blood.
+
+const CATALOG: str = "metadata.db"
+const OLD_CATALOG: str = "nalanda.db"
+
+/// Calibre may be writing at the same moment; wait this long for it rather than fail.
+const BUSY_WAIT_MS: i64 = 5000
+
+/// Where a library is. It holds no open file, so threads can each have a copy: every operation opens the catalog,
+/// because a bsqlite writer keeps other programs out for as long as it is open.
+@derive(Eq)
+pub struct Library {
+    root: str
+    /// Where to back up the catalog before Nalanda's first write; empty when there is nothing to protect.
+    backup_dir: str = ""
+}
+
+pub bundle Machine = { std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+/// Opens `path` for reading or, for `write`, reading and writing.
+priv fn open_catalog(path: str, write: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let waited = 0i64
+    while waited < BUSY_WAIT_MS {
+        let opened = if write { try bsqlite.Database.open_rw(path) } else { try bsqlite.Database.open(path) }
+        match move opened {
+            .Ok(db) => { return db }
+            .Err(e) => if !(e is .Busy) { fail db_error(e) }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+    fail db_error(.Busy)
+}
+
+/// Whether `root` already holds a library (calibre's or Nalanda 0.0.1's).
+pub fn library_exists(root: str) -> bool needs { std.sys.Fs } { is_file("$root/$CATALOG") || is_file("$root/$OLD_CATALOG") }
+
+/// Where Nalanda keeps a copy of each calibre catalog as it was before Nalanda first changed it: outside the library,
+/// where calibre won't see it.
+pub fn default_backup_dir() -> str needs { std.sys.Env } {
+    let data = data_home()
+    if data.is_empty() { "" } else { "$data/nalanda/calibre-backups" }
+}
+
+/// Opens the library at `root`. An existing calibre library is used in place; a Nalanda 0.0.1 library is converted;
+/// otherwise a new, empty calibre library is created.
+pub fn Library.open(root: str, backup_dir: str) -> Library needs { Machine } fails { Error } {
+    let path = "$root/$CATALOG"
+    let lib = Library { root: root.clone(), backup_dir: backup_dir.clone() }
+    if !is_file(path) {
+        make_dirs(root)?
+        if is_file("$root/$OLD_CATALOG") { convert_old_library(root, backup_dir)? } else { create_catalog(path)? }
+        // Nothing in this catalog predates Nalanda, so there's nothing to protect.
+        lib.backup_dir = ""
+    }
+    let db = open_catalog(path, false)?
+    defer bsqlite.Database.close(move db)
+    let _ = query_with(mut db, "SELECT count(*) FROM books", [])?
+    lib
+}
+
+/// Creates an empty catalog the way calibre 6.13 does. Newer calibre versions upgrade it when they open it. It is
+/// built under a temporary name, so a failure leaves no half-made library.
+fn create_catalog(path: str) needs { Machine } fails { Error } {
+    let building = "$path.creating"
+    discard_file(building)
+    errdefer discard_file(building)
+    build_catalog(building)?
+    rename_file(building, path)?
+}
+
+priv fn build_catalog(path: str) needs { Machine } fails { Error } {
+    let db = open_catalog(path, true)?
+    defer bsqlite.Database.close(move db)
+    exec(mut db, "BEGIN IMMEDIATE")?
+    exec(mut db, CALIBRE_SCHEMA)?
+    exec_with(mut db, "INSERT INTO library_id (uuid) VALUES (?1)", [txt(new_uuid()?)])?
+    exec(mut db, "COMMIT")?
+}
+
+pub fn new_uuid() -> str needs { std.sys.Random } fails { Error } {
+    let id = std.Uuid.v4() catch { e => { fail Error.Io("no random numbers") } }
+    id.text()
+}
+
+/// Copies the catalog into `dir` once, named after calibre's library id. The caller holds the catalog open for
+/// writing, which keeps other programs from changing it during the copy.
+priv fn backup_once(mut db: bsqlite.Database, root: str, dir: str) needs { std.sys.Fs } fails { Error } {
+    let id = query_text(mut db, "SELECT uuid FROM library_id", [])?
+    let backup = "$dir/${id ?? sanitize(root)}.db"
+    if is_file(backup) { return }
+    make_dirs(dir)?
+    if (query_text(mut db, "PRAGMA journal_mode", [])? ?? "") == "wal" {
+        // Other programs can write to a WAL catalog beside this one, and its latest changes are in the log.
+        exec(mut db, "PRAGMA locking_mode = EXCLUSIVE")?
+        if is_file("$root/$CATALOG-wal") { copy_file("$root/$CATALOG-wal", "$backup-wal")? }
+    }
+    copy_file("$root/$CATALOG", "$backup.part")?
+    rename_file("$backup.part", backup)?
+}
+
+/// Runs `body` in a transaction with calibre's function-calling triggers suspended, after backing up a pre-existing
+/// catalog once.
+priv fn write_catalog<T>(path: str, root: str, backup_dir: str, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { Error, E } {
+    let db = open_catalog(path, true)?
+    // Closing rolls an unfinished transaction back.
+    defer bsqlite.Database.close(move db)
+    if !backup_dir.is_empty() { backup_once(mut db, root, backup_dir)? }
+    exec(mut db, "BEGIN IMMEDIATE")?
+    let triggers = suspend_triggers(mut db)?
+    let value = body(mut db)?
+    restore_triggers(mut db, triggers)?
+    exec(mut db, "COMMIT")?
+    value
+}
+
+fn Library.catalog_file(lib: Library) -> str { "${lib.root}/$CATALOG" }
+
+/// Lists books, filtered by a case-insensitive search over title, authors, series and tags.
+pub fn Library.list(lib: Library, query: str, sort: SortBy) -> Vec<Book> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(lib.catalog_file(), false)?
+    defer bsqlite.Database.close(move db)
+    load_books(mut db, query, sort)?
+}
+
+pub fn Library.get(lib: Library, id: i64) -> Book needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(lib.catalog_file(), false)?
+    defer bsqlite.Database.close(move db)
+    load_book(mut db, id)?
+}
+
+/// Absolute path of the book's folder.
+pub fn Library.book_path(lib: Library, id: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(lib.catalog_file(), false)?
+    defer bsqlite.Database.close(move db)
+    let .Some(dir) = query_text(mut db, "SELECT path FROM books WHERE id = ?1", [int(id)])? else { fail .NotFound(id) }
+    if dir.is_empty() { lib.root.clone() } else { "${lib.root}/$dir" }
+}
+
+pub fn Library.format_path(lib: Library, id: i64, format: Format) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(lib.catalog_file(), false)?
+    defer bsqlite.Database.close(move db)
+    let rows = query_with(mut db, "SELECT b.path, d.name FROM data d JOIN books b ON b.id = d.book WHERE d.book = ?1 AND d.format = ?2", [int(id), txt(format.label())])?
+    if rows.is_empty() { fail .MissingFormat { id, format } }
+    "${lib.root}/${cell_str(rows, 0, 0) ?? ""}/${cell_str(rows, 0, 1) ?? ""}.${format.key()}"
+}
+
+/// The cover file of a book, or `None` when it has none.
+pub fn Library.cover_path(lib: Library, id: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(lib.catalog_file(), false)?
+    defer bsqlite.Database.close(move db)
+    let rows = query_with(mut db, "SELECT path, has_cover FROM books WHERE id = ?1", [int(id)])?
+    if rows.is_empty() { fail .NotFound(id) }
+    if cell_i64(rows, 0, 1) == 0 { return .None }
+    .Some("${lib.root}/${cell_str(rows, 0, 0) ?? ""}/cover.jpg")
+}
+
+/// Imports an ebook file: reads its metadata and cover and copies it into the library. The source file is left
+/// untouched.
+pub fn Library.add_book(lib: Library, source: str) -> Book needs { Machine } fails { Error } {
+    let info = read_book_info(source)?
+    let uuid = new_uuid()?
+    let id = write_catalog(lib.catalog_file(), lib.root, lib.backup_dir) { mut db => insert_book(mut db, info.metadata, uuid)? }?
+    // Leave no half-imported book behind.
+    match (try store_import(lib, id, info, source)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = try lib.remove_book(id)
+            fail e
+        }
+    }
+    lib.get(id)?
+}
+
+priv fn store_import(lib: Library, id: i64, info: BookInfo, source: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    make_dirs(lib.book_path(id)?)?
+    if info.cover is .Some(cover) {
+        // An undecodable embedded cover shouldn't stop the import.
+        if (try cover_jpeg(cover.data)) is .Ok(jpeg) { write_cover(lib, id, jpeg)? }
+    }
+    lib.add_format(id, source, info.format)?
+}
+
+/// Copies `source` into the book's folder as its `format` file, replacing any existing file of that format.
+pub fn Library.add_format(lib: Library, id: i64, source: str, format: Format) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let book = lib.get(id)?
+    let dir = lib.book_path(id)?
+    make_dirs(dir)?
+    let name = format_file_name(book.metadata, format)
+    let dest = "$dir/$name.${format.key()}"
+    if source != dest { copy_file(source, dest)? }
+    let size = file_size(dest)?
+    let previous = write_catalog(lib.catalog_file(), lib.root, lib.backup_dir) { mut db => record_format(mut db, id, format, name, size)? }?
+    if previous is .Some(old) { discard_file("$dir/$old") }
+}
+
+/// Replaces a book's metadata. Files keep their names; calibre renames them the next time it edits the book.
+pub fn Library.update_metadata(lib: Library, id: i64, m: Metadata) -> Book needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write_catalog(lib.catalog_file(), lib.root, lib.backup_dir) { mut db => write_metadata(mut db, id, m)? }?
+    lib.get(id)?
+}
+
+/// Deletes a book from the catalog and removes its folder.
+pub fn Library.remove_book(lib: Library, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let dir = lib.book_path(id)?
+    write_catalog(lib.catalog_file(), lib.root, lib.backup_dir) { mut db => delete_book(mut db, id)? }?
+    // A damaged path must not take more than the book's own folder with it.
+    let parts = dir[std.num.min(lib.root.len() + 1, dir.len())..].clone().split("/")
+    if parts.len() < 2 || parts.contains("..") || parts.contains(".") || parts.contains("") { return }
+    std.sys.Fs.remove_tree(dir) catch { e => { fail io_error(e) } }
+    // Drop the author folder once its last book is gone; removing a folder that isn't empty fails.
+    discard_file(std.path.parent(dir) ?? dir)
+}
+
+/// Replaces the cover; any image format the `image` package reads is stored as `cover.jpg`, as calibre expects.
+pub fn Library.set_cover(lib: Library, id: i64, data: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write_cover(lib, id, cover_jpeg(data)?)?
+}
+
+priv fn write_cover(lib: Library, id: i64, jpeg: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    write_file("${lib.book_path(id)?}/cover.jpg", jpeg)?
+    write_catalog(lib.catalog_file(), lib.root, lib.backup_dir) { mut db => mark_cover(mut db, id)? }?
+}
+
+/// Makes a string safe as a single path component on every OS.
+pub fn sanitize(s: str) -> str {
+    let cleaned = ""
+    for c in s.chars() {
+        let bad = c < 32 || (c >= 127 && c < 160) || c == '/' || c == 92 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<'
+            || c == '>' || c == '|'
+        if bad { cleaned.push("_") } else { cleaned.push_scalar(c) }
+    }
+    let start = cleaned.trim()
+    let kept = start[..start.rskip_bytes(start.len()) { b => b == '.' }].clone().trim()
+    let out = ""
+    let n = 0u64
+    for c in kept.chars() {
+        if n < 80 { out.push_scalar(c) }
+        n += 1
+    }
+    if out.is_empty() || out.starts_with(".") { "_$out" } else { out }
+}
+
+/// `NALANDA_LIBRARY`, or `~/Nalanda Library`; empty without a home folder.
+pub fn default_library_dir() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("NALANDA_LIBRARY") ?? ""
+    if !set.is_empty() { return set }
+    let home = home_dir()
+    if home.is_empty() { "" } else { "$home/Nalanda Library" }
+}

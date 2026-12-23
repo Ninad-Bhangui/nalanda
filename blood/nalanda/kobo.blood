@@ -1,0 +1,190 @@
+namespace nalanda
+
+// Kobo e-readers, which mount as USB mass storage and keep their catalog in `.kobo/KoboReader.sqlite`. Devices are
+// local hardware, so the desktop app uses this directly and the server does not expose it.
+
+/// Where the device sees its own storage; sideloaded content ids are this plus the path relative to the USB mount.
+const ONBOARD: str = "file:///mnt/onboard/"
+
+@derive(Copy, Eq, Show)
+pub enum ReadStatus { Unread, Reading, Finished }
+
+/// A book on the device: indexed by Kobo (has a `content_id`), present as a file but not yet indexed (copied since the
+/// last eject), or both.
+@derive(Eq, Show)
+pub struct DeviceBook {
+    content_id: str = ""
+    /// Path on the mounted volume; empty for store-bought books whose files are encrypted and managed by the device.
+    path: str = ""
+    title: str
+    authors: str = ""
+    percent_read: f64 = 0.0
+    status: ReadStatus = .Unread
+}
+
+@derive(Eq, Show)
+pub struct KoboDevice { mount: str, serial: str = "", firmware: str = "", model_id: str = "" }
+
+/// Scans mounted volumes for connected Kobo e-readers.
+pub fn detect_kobo_devices() -> Vec<KoboDevice> needs { std.sys.Fs } {
+    let out: Vec<KoboDevice> = []
+    let .Ok(raw) = (try read_file("/proc/self/mounts")) else { return out }
+    for mount in parse_mounts(std.text.from_utf8_lossy(raw)) { if (try KoboDevice.open(mount)) is .Ok(d) { out.push(d) } }
+    out
+}
+
+/// Mount points from `/proc/mounts`, sorted, skipping virtual filesystems.
+fn parse_mounts(contents: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let virtual: [str; 12] = ["proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2", "overlay", "securityfs", "debugfs", "mqueue", "squashfs"]
+    for line in contents.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 3 { continue }
+        let real = true
+        for v in virtual { real = real && fields[2] != v }
+        if real { out.push(unescape_octal(fields[1])) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Paths are octal-escaped in `/proc/mounts` (`\040` for a space).
+priv fn unescape_octal(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < src.len() {
+        let code = 0u64
+        let octal = src[i] == 92 && i + 4 <= src.len()
+        if octal {
+            for d in src[(i + 1)..(i + 4)] {
+                octal = octal && d >= '0' && d <= '7'
+                if octal { code = code * 8 + (d - '0').to_u64() }
+            }
+        }
+        if octal && code < 256 {
+            out.push_byte(code.to_u8())
+            i += 4
+        } else {
+            out.push_byte(src[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Opens a Kobo mounted at `mount`.
+pub fn KoboDevice.open(mount: str) -> KoboDevice needs { std.sys.Fs } fails { Error } {
+    let base = mount.trim_end().clone()
+    let device = KoboDevice { mount: if base == "/" { "" } else { base } }
+    if !is_file(device.catalog_file()) { fail .Device("$mount is not a Kobo device") }
+    if (try read_file("${device.mount}/.kobo/version")) is .Ok(raw) { device.read_version(std.text.from_utf8_lossy(raw)) }
+    device
+}
+
+/// Reads `.kobo/version`: `serial,?,firmware,?,?,model-id`.
+fn KoboDevice.read_version(mut d: KoboDevice, version: str) {
+    let fields = version.trim().split(",")
+    if fields.len() < 3 || fields[0].is_empty() { return }
+    d.serial = fields[0].trim()
+    d.firmware = fields[2].trim()
+    d.model_id = fields[fields.len() - 1].trim()
+}
+
+fn KoboDevice.catalog_file(d: KoboDevice) -> str { "${d.mount}/.kobo/KoboReader.sqlite" }
+
+/// "Kobo eReader (388)": the product code is the end of the model id, without leading zeros.
+pub fn KoboDevice.display_name(d: KoboDevice) -> str {
+    let parts = d.model_id.split("-")
+    let tail = parts.try_pop() ?? ""
+    let code = tail[tail.skip_bytes(0) { b => b == '0' }..].clone()
+    if code.is_empty() { code = tail }
+    if code.is_empty() { "Kobo eReader" } else { "Kobo eReader ($code)" }
+}
+
+/// Lists books: everything Kobo has indexed plus sideloaded files it has not seen yet.
+pub fn KoboDevice.books(d: KoboDevice) -> Vec<DeviceBook> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let books = indexed_books(d)?
+    let known: Set<str> = Set.new()
+    for b in books { if !b.path.is_empty() { let _ = known.insert(b.path.clone()) } }
+    let files: Vec<str> = []
+    collect_ebook_files(d.mount, mut files)?
+    for path in files {
+        if known.contains(path) { continue }
+        // Files Nalanda (or calibre) sent are named "<Title> - <Authors>".
+        let stem = file_stem(path)
+        let title = stem.clone()
+        let authors = ""
+        if (try stem.rfind(" - ")) is .Ok(at) {
+            title = stem[..at].clone()
+            authors = stem[(at + 3)..].clone()
+        }
+        books.push(DeviceBook { path: path.clone(), title, authors })
+    }
+    books
+}
+
+priv fn indexed_books(d: KoboDevice) -> Vec<DeviceBook> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(d.catalog_file(), false)?
+    defer bsqlite.Database.close(move db)
+    // Content type 6 is a book; chapters use other values.
+    let rows = query_with(mut db, "SELECT ContentID, Title, Attribution, ___PercentRead, ReadStatus FROM content WHERE ContentType = 6 ORDER BY Title COLLATE NOCASE", [])?
+    let out: Vec<DeviceBook> = []
+    for i in 0..rows.len() {
+        let id = cell_str(rows, i, 0) ?? ""
+        let path = if id.starts_with(ONBOARD) { "${d.mount}/${id[ONBOARD.len()..]}" } else { "" }
+        let status = cell_i64(rows, i, 4)
+        out.push(DeviceBook {
+            content_id: id, path, title: cell_str(rows, i, 1) ?? "", authors: cell_str(rows, i, 2) ?? ""
+            percent_read: cell_f64(rows, i, 3) ?? 0.0
+            status: if status == 1 { ReadStatus.Reading } else if status == 2 { ReadStatus.Finished } else { ReadStatus.Unread }
+        })
+    }
+    out
+}
+
+priv fn collect_ebook_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(if dir.is_empty() { "/" } else { dir }) catch { e => { fail io_error(e) } }
+    for e in entries {
+        // .kobo, .adobe-digital-editions, macOS metadata, ...
+        if e.name.starts_with(".") { continue }
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir { collect_ebook_files(path, mut out)? }
+        if e.kind is .File && Format.from_path(path).is_some() { out.push(path) }
+    }
+}
+
+/// Copies a book onto the device as `<Author>/<Title> - <Author>.<ext>` (calibre's default layout). Kobo indexes it
+/// after the device is ejected.
+pub fn KoboDevice.send_book(d: KoboDevice, source: str, m: Metadata) -> str needs { std.sys.Fs } fails { Error } {
+    let format = Format.from_path(source) ?? .Epub
+    let dir = "${d.mount}/${sanitize(m.authors.get(0) ?? "Unknown")}"
+    make_dirs(dir)?
+    let dest = "$dir/${sanitize(m.title)} - ${sanitize(m.authors_display())}.${format.extension()}"
+    copy_file(source, dest)?
+    dest
+}
+
+/// Deletes a sideloaded book: its rows in the device's catalog, so it disappears from the home screen immediately, and
+/// its file. The rows go first, so a catalog that can't be changed leaves the book whole.
+pub fn KoboDevice.delete_book(d: KoboDevice, b: DeviceBook) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if b.path.is_empty() { fail .Device("${b.title} is not a sideloaded book and cannot be deleted from here") }
+    if !b.content_id.is_empty() { forget_book(d, b.content_id)? }
+    if is_file(b.path) { std.sys.Fs.remove(b.path) catch { e => { fail io_error(e) } } }
+    let parent = std.path.parent(b.path) ?? d.mount
+    // Only succeeds once the folder is empty.
+    if parent != d.mount { discard_file(parent) }
+}
+
+priv fn forget_book(d: KoboDevice, id: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(d.catalog_file(), true)?
+    defer bsqlite.Database.close(move db)
+    exec(mut db, "BEGIN IMMEDIATE")?
+    // Chapters reference their book via BookID.
+    exec_with(mut db, "DELETE FROM content WHERE ContentID = ?1 OR BookID = ?1", [txt(id)])?
+    if query_text(mut db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ShelfContent'", [])?.is_some() {
+        exec_with(mut db, "DELETE FROM ShelfContent WHERE ContentId = ?1", [txt(id)])?
+    }
+    exec(mut db, "COMMIT")?
+}

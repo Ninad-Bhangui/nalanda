@@ -1,0 +1,72 @@
+namespace nalanda_desktop
+
+test "a long text is split at spaces and loses nothing else" {
+    let word = "harbour "
+    let long = ""
+    for _ in 0..1000 { long.push(word) }
+    let parts = split_prose("first\n\n$long")
+    assert parts[0] == "first" && parts[1] == " "
+    let joined = ""
+    for i in 2..parts.len() {
+        assert parts[i].len() <= PROSE_CHUNK
+        if i > 2 { joined.push(" ") }
+        joined.push(parts[i])
+    }
+    assert joined.trim() == long.trim()
+}
+
+test "a text without spaces is split between characters" {
+    let long = ""
+    for _ in 0..2000 { long.push("é漢") }
+    assert std.text.join(split_prose(long), "") == long
+}
+
+test "saving an untouched editor changes nothing" {
+    let m = nalanda.Metadata {
+        title: "Emma", authors: ["Jane Austen", "Someone Else"], series: .Some("Novels"), series_index: .Some(2.5)
+        publisher: .Some("P"), published: .Some("1815-12-23"), language: .Some("eng"), tags: ["a", "b c"], description: .Some("one\r\ntwo\nthree")
+    }
+    m.add_identifier("isbn", "9780141439587")
+    m.add_identifier("uuid", "x")
+    assert Editor.of(nalanda.Book { id: 1, metadata: m.clone() }).metadata(m) == m
+}
+
+test "the editor writes what was typed" {
+    let before = nalanda.Metadata { title: "Old", description: .Some("text") }
+    before.add_identifier("isbn", "1")
+    before.add_identifier("uuid", "kept")
+    let e = Editor { title: " New ", authors: "A & B & ", number: "not a number", tags: "x, , y", description: "one${BREAK}two" }
+    let m = e.metadata(before)
+    assert m.title == "New" && m.authors == ["A", "B"] && m.tags == ["x", "y"]
+    assert m.series_index.is_none() && m.description == Option.Some("one\ntwo")
+    assert m.identifier("isbn").is_none() && m.identifier("uuid") == Option.Some("kept")
+}
+
+test "library and device books match whatever their punctuation and case" {
+    assert book_key("Persuasion: A Novel", "Jane Austen") == book_key("persuasion_ a novel", "JANE AUSTEN")
+    assert book_key("ab", "c") != book_key("a", "bc")
+}
+
+test "sizes read as Rune shows them" {
+    assert human_size(1023) == "1023 B" && human_size(1024) == "1.0 KB"
+    assert human_size(1572864) == "1.5 MB" && human_size(5368709120) == "5.0 GB"
+}
+
+test "typed paths are cleaned up" {
+    assert expand_home(" ~/Books/ ", "/home/me") == "/home/me/Books"
+    assert expand_home("'/a b/c.epub'", "/home/me") == "/a b/c.epub"
+    assert expand_home("/", "/home/me") == "/" && expand_home("~other/x", "/home/me") == "~other/x"
+}
+
+priv fn sixteen_mib(id: i64) -> CoverKey { CoverKey { id, w: 2048, h: 2048 } }
+
+test "the cover cache keeps to its budget and drops what was shown longest ago" {
+    let c = Covers {}
+    for id in 1i64..7 { c.show(sixteen_mib(id)) }
+    assert c.bytes == COVER_BUDGET && c.entries.len() == 6
+    c.show(sixteen_mib(1))
+    c.show(sixteen_mib(7))
+    assert c.bytes == COVER_BUDGET
+    assert (try c.index.get(sixteen_mib(1))).is_ok() && (try c.index.get(sixteen_mib(2))).is_err()
+    for i in 0..c.entries.len() { assert (try c.index.get(c.entries[i].key)) == Result.Ok(i) }
+}

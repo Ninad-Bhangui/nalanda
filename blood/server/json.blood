@@ -1,0 +1,58 @@
+namespace nalanda_server
+
+// The JSON shapes of the API: the ones `nalanda-core` gives the Rust server.
+
+@derive(std.Json)
+struct FormatJson { format: str, size: u64 }
+
+@derive(std.Json)
+struct MetadataJson {
+    title: str = ""
+    authors: Vec<str> = []
+    series: Option<str> = .None
+    series_index: Option<f64> = .None
+    publisher: Option<str> = .None
+    language: Option<str> = .None
+    published: Option<str> = .None
+    description: Option<str> = .None
+    tags: Vec<str> = []
+    identifiers: std.Map<str, str> = std.Map.new()
+}
+
+@derive(std.Json)
+struct BookJson { id: i64, metadata: MetadataJson, formats: Vec<FormatJson>, has_cover: bool, added_at: str, modified_at: str }
+
+@derive(std.Json)
+struct ConvertJson { to: str, from: Option<str> = .None }
+
+@derive(std.Json)
+struct ErrorJson { error: str }
+
+fn MetadataJson.of(m: nalanda.Metadata) -> MetadataJson {
+    let identifiers: std.Map<str, str> = std.Map.new()
+    for i in m.identifiers { identifiers.insert(i.scheme.clone(), i.value.clone()) }
+    MetadataJson {
+        title: m.title.clone(), authors: m.authors.clone(), series: m.series.clone(), series_index: m.series_index
+        publisher: m.publisher.clone(), language: m.language.clone(), published: m.published.clone()
+        description: m.description.clone(), tags: m.tags.clone(), identifiers
+    }
+}
+
+fn MetadataJson.metadata(j: MetadataJson) -> nalanda.Metadata {
+    let m = nalanda.Metadata {
+        title: j.title.clone(), authors: j.authors.clone(), series: j.series.clone(), series_index: j.series_index
+        publisher: j.publisher.clone(), language: j.language.clone(), published: j.published.clone()
+        description: j.description.clone(), tags: j.tags.clone()
+    }
+    for scheme in j.identifiers.keys() { m.add_identifier(scheme, j.identifiers.get(scheme) ?? "") }
+    m
+}
+
+fn BookJson.of(b: nalanda.Book) -> BookJson {
+    let formats: Vec<FormatJson> = []
+    for f in b.formats { formats.push(FormatJson { format: f.format.key(), size: f.size }) }
+    BookJson {
+        id: b.id, metadata: MetadataJson.of(b.metadata), formats, has_cover: b.has_cover
+        added_at: std.time.format_rfc3339(b.added), modified_at: std.time.format_rfc3339(b.modified)
+    }
+}

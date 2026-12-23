@@ -1,0 +1,34 @@
+namespace nalanda_server
+
+// The OPDS 1.2 catalog, which makes the library browsable from reader apps such as KOReader and Moon+ Reader.
+
+priv fn esc(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out.replace("\"", "&quot;")
+}
+
+fn acquisition_feed(books: Vec<nalanda.Book>) -> str {
+    let latest = std.time.Timestamp { ns: 0 }
+    for b in books { if b.modified.ns > latest.ns { latest = b.modified } }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:opds=\"http://opds-spec.org/2010/catalog\">\n  <id>urn:nalanda:library</id>\n  <title>Nalanda Library</title>\n  <updated>${std.time.format_rfc3339(latest)}</updated>\n"
+    out.push("  <link rel=\"self\" href=\"/opds\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n")
+    out.push("  <link rel=\"search\" href=\"/opds?q={searchTerms}\" type=\"application/atom+xml\"/>\n")
+    for b in books {
+        out.push("  <entry>\n    <id>urn:nalanda:book:${b.id}</id>\n    <title>${esc(b.metadata.title)}</title>\n    <updated>${std.time.format_rfc3339(b.modified)}</updated>\n")
+        for a in b.metadata.authors { out.push("    <author><name>${esc(a)}</name></author>\n") }
+        if b.metadata.description is .Some(d) { out.push("    <summary>${esc(d)}</summary>\n") }
+        if b.has_cover {
+            for rel in ["image", "image/thumbnail"] {
+                out.push("    <link rel=\"http://opds-spec.org/$rel\" href=\"/api/books/${b.id}/cover\"/>\n")
+            }
+        }
+        for f in b.formats {
+            out.push("    <link rel=\"http://opds-spec.org/acquisition\" href=\"/api/books/${b.id}/formats/${f.format.extension()}\" type=\"${esc(f.format.mime())}\"/>\n")
+        }
+        out.push("  </entry>\n")
+    }
+    out.push("</feed>\n")
+    out
+}

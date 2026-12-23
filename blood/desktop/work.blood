@@ -1,0 +1,174 @@
+namespace nalanda_desktop
+
+// Work that would hold up the window: it runs on tasks beside it and reports back through one channel.
+
+@derive(Eq)
+struct Connected { device: nalanda.KoboDevice, books: Vec<nalanda.DeviceBook> = [] }
+
+enum Job {
+    Import(Vec<str>)
+    Convert { id: i64, to: nalanda.Format }
+    Send { device: nalanda.KoboDevice, book: nalanda.Book }
+    DeleteOnDevice { device: nalanda.KoboDevice, book: nalanda.DeviceBook }
+    ReadDevice(nalanda.KoboDevice)
+    Open { path: str, title: str }
+}
+
+/// A job with the library it is about, which may be another one by the time it runs.
+struct Work { lib: nalanda.Library, converters: nalanda.Converters, job: Job }
+
+struct CoverWork { lib: nalanda.Library, key: CoverKey, generation: u64 }
+
+enum Done {
+    Imported { added: Vec<i64>, failed: Vec<str> }
+    Converted { to: nalanda.Format, result: Result<str, nalanda.Error> }
+    Sent { mount: str, converted: bool, result: Result<str, nalanda.Error> }
+    Deleted { mount: str, title: str, result: Result<(), nalanda.Error> }
+    DeviceRead { mount: str, result: Result<Vec<nalanda.DeviceBook>, nalanda.Error> }
+    Opened(Result<nalanda.Document, nalanda.Error>)
+    Devices(Vec<Connected>)
+    Cover { key: CoverKey, generation: u64, image: image.Image }
+    /// Why, or empty when it was asked to.
+    ServerStopped(str)
+}
+
+/// Formats Kobo devices read, in the order Nalanda prefers to send them.
+const KOBO_FORMATS: [nalanda.Format; 5] = [
+    nalanda.Format.Kepub, nalanda.Format.Epub, nalanda.Format.Pdf, nalanda.Format.Cbz, nalanda.Format.Txt,
+]
+
+/// The best of the book's formats that Kobo devices read.
+priv fn kobo_format(book: nalanda.Book) -> Option<nalanda.Format> {
+    for f in KOBO_FORMATS { if book.has_format(f) { return .Some(f) } }
+    .None
+}
+
+const DEVICE_POLL_NS: u64 = 3000000000
+
+/// The one call of `ui`'s host that is safe off the UI thread. `ui.WindowHost` can't be shared between tasks, so this
+/// binds it directly, as Blood's own terminal does.
+shareable extern service WakeSys {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// An event no widget handles: it only ends the window's wait.
+const WAKE_EVENT: u64 = 16642
+
+bundle Hands = { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, WakeSys }
+
+/// Hands `done` to the window and wakes it.
+priv fn report(results: std.sync.Channel<Done>, window: u64, move done: Done) needs { WakeSys } {
+    let _ = results.try_send(move done)
+    let _ = WakeSys.post_event(window, WAKE_EVENT, 0, 0, 0)
+}
+
+/// Runs jobs one at a time until the channel closes. `quitting` stops an import between two books.
+fn job_worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Done>, window: u64, quitting: std.sync.WaitFlag) needs { Hands } {
+    loop {
+        let .Ok(work) = (try jobs.recv()) else { break }
+        report(results, window, run_job(work, quitting))
+    }
+}
+
+priv fn run_job(work: Work, quitting: std.sync.WaitFlag) -> Done needs { Hands } {
+    match work.job {
+        .Import(paths) => {
+            let added: Vec<i64> = []
+            let failed: Vec<str> = []
+            for path in collect_ebooks(paths) {
+                if quitting.is_set() { break }
+                match (try work.lib.add_book(path)) {
+                    .Ok(book) => added.push(book.id)
+                    .Err(e) => failed.push("$path: ${e.message()}")
+                }
+            }
+            .Imported { added, failed }
+        }
+        .Convert { id, to } => .Converted { to, result: try nalanda.convert_library_book(work.lib, work.converters, id, to, .None) }
+        .Send { device, book } => {
+            let converted = kobo_format(book).is_none()
+            .Sent { mount: device.mount.clone(), converted, result: try send_to_device(work, device, book) }
+        }
+        .DeleteOnDevice { device, book } => .Deleted { mount: device.mount.clone(), title: book.title.clone(), result: try device.delete_book(book) }
+        .ReadDevice(device) => .DeviceRead { mount: device.mount.clone(), result: try device.books() }
+        .Open { path, title } => .Opened(try open_document(path, title))
+    }
+}
+
+/// Copies a book to the device and returns where; a book in no format Kobo reads becomes an EPUB first.
+priv fn send_to_device(work: Work, device: nalanda.KoboDevice, book: nalanda.Book) -> str needs { Hands } fails { nalanda.Error } {
+    let ready = kobo_format(book)
+    if ready.is_none() {
+        nalanda.convert_library_book(work.lib, work.converters, book.id, .Epub, .None) catch {
+            e => { fail .Convert("needs conversion to EPUB first: ${e.message()}") }
+        }
+    }
+    device.send_book(work.lib.format_path(book.id, ready ?? .Epub)?, book.metadata)?
+}
+
+priv fn open_document(path: str, title: str) -> nalanda.Document needs { Hands } fails { nalanda.Error } {
+    let doc = nalanda.read_document(path)?
+    if doc.title.is_empty() { doc.title = title.clone() }
+    doc
+}
+
+/// Expands folders and keeps only files with an ebook extension.
+fn collect_ebooks(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let stack = paths.clone()
+    while (try stack.pop()) is .Ok(path) {
+        if nalanda.is_dir(path) {
+            let .Ok(entries) = (try std.sys.Fs.list(path)) else { continue }
+            for e in entries { stack.push("$path/${e.name}") }
+        } else if nalanda.Format.from_path(path).is_some() {
+            out.push(path)
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Looks for connected Kobo devices every few seconds, reporting only changes, so an idle app draws nothing.
+fn device_watcher(results: std.sync.Channel<Done>, window: u64, quitting: std.sync.WaitFlag) needs { Hands } {
+    let last = "?"
+    loop {
+        let found: Vec<Connected> = []
+        let summary = ""
+        for device in nalanda.detect_kobo_devices() {
+            let books = (try device.books()).ok() ?? []
+            summary.push("${device.mount}|${books.len()}\n")
+            found.push(Connected { device: device.clone(), books })
+        }
+        if summary != last {
+            last = summary
+            report(results, window, .Devices(found))
+        }
+        if quitting.wait_timeout(DEVICE_POLL_NS) { break }
+    }
+}
+
+fn cover_worker(covers: std.sync.Channel<CoverWork>, results: std.sync.Channel<Done>, window: u64) needs { Hands } {
+    loop {
+        let .Ok(work) = (try covers.recv()) else { break }
+        let path = (try work.lib.cover_path(work.key.id)).ok() ?? .None
+        let .Some(file) = path else { continue }
+        if decode_cover(file, work.key.w, work.key.h) is .Some(picture) {
+            report(results, window, .Cover { key: work.key, generation: work.generation, image: picture })
+        }
+    }
+}
+
+/// A listening socket and what to answer from.
+linear struct Serving { srv: http.BoundServer, api: nalanda_server.Api }
+
+/// Runs one content server at a time, each until its handle shuts it down.
+fn server_worker(servers: std.sync.Channel<Serving>, results: std.sync.Channel<Done>, window: u64) needs { Hands, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    loop {
+        let .Ok(Serving { srv, api }) = (try servers.recv()) else { break }
+        let why = match (try nalanda_server.serve(move srv, api)) {
+            .Ok(_) => ""
+            .Err(e) => e.message()
+        }
+        report(results, window, .ServerStopped(why))
+    }
+}

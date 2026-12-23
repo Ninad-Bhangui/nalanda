@@ -1,0 +1,95 @@
+namespace nalanda
+
+test "the file name fills in what the book doesn't say" {
+    let m = Metadata {}
+    fill_from_file_name(mut m, "/x/Jane Austen - Emma.kepub.epub")
+    assert m.title == "Emma" && m.authors == ["Jane Austen"]
+    let kept = Metadata { title: "Kept" }
+    fill_from_file_name(mut kept, "Other - Name.txt")
+    assert kept.title == "Kept" && kept.authors == ["Other"]
+}
+
+test "PDF text and author lists decode" {
+    assert decode_pdf_string([0xfe, 0xff, 0x00, 0x45, 0x00, 0xe9]) == "Eé"
+    assert decode_pdf_string([67, 97, 102, 0xe9]) == "Café"
+    assert split_authors("A B & C D; E and F") == ["A B", "C D", "E", "F"]
+}
+
+test "PDF information becomes metadata" {
+    let src = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n3 0 obj\n<< /Title (On \\(Early\\) Rivers) /Author (Ann Reed and Bo Li) /Keywords (water; maps, ) >>\nendobj\n"
+    let offsets: Vec<u64> = [src.find("1 0 obj")?, src.find("2 0 obj")?, src.find("3 0 obj")?]
+    let xref = src.len()
+    src.push("xref\n0 4\n0000000000 65535 f \n")
+    for at in offsets {
+        push_padded(mut src, at, 10)
+        src.push(" 00000 n \n")
+    }
+    src.push("trailer\n<< /Size 4 /Root 1 0 R /Info 3 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    let m = read_pdf_metadata(std.bytes.of_str(src))?
+    assert m.title == "On (Early) Rivers"
+    assert m.authors == ["Ann Reed", "Bo Li"] && m.tags == ["water", "maps"]
+}
+
+test "links resolve and identifiers are classified" {
+    assert resolve_href("text/nav.xhtml", "ch1.xhtml#a") == "text/ch1.xhtml#a"
+    assert resolve_href("nav/nav.xhtml", "../text/ch%201.xhtml") == "text/ch 1.xhtml"
+    assert resolve_href("toc.ncx", "ch1.xhtml") == "ch1.xhtml"
+    assert parse_identifier(.None, "urn:isbn:978-0") == Option.Some(Identifier { scheme: "isbn", value: "978-0" })
+    assert parse_identifier(.Some("ISBN"), "123") == Option.Some(Identifier { scheme: "isbn", value: "123" })
+    assert parse_identifier(.None, "plain").is_none()
+}
+
+test "a written EPUB reads back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/book.epub"
+        let m = Metadata {
+            title: "Tom & Jerry <Collected>", authors: ["Jane Doe", "John Roe"], series: .Some("Cartoons"), series_index: .Some(2.5)
+            publisher: .Some("Acme"), language: .Some("fr"), description: .Some("A \"quoted\" description"), tags: ["Humor", "Classics"]
+        }
+        m.add_identifier("isbn", "9780000000002")
+        let chapters: Vec<Chapter> = [
+            Chapter { title: .Some("Opening"), blocks: [.Heading { level: 1, text: "Opening" }, .Paragraph("Cats & mice\nchase.")] },
+            Chapter { blocks: [.Quote("Indeed"), .Separator] },
+        ]
+        let cover = Cover { data: [0x89, 80, 78, 71, 1, 2, 3], media_type: "image/png" }
+        write_epub(path, m, chapters, .Some(cover.clone()))?
+        let book = Epub.open(path)?
+        m.add_identifier("uuid", book.metadata.identifier("uuid") ?? "")
+        assert book.metadata == m
+        assert book.cover()? == Option.Some(cover)
+        let doc = book.document()?
+        assert doc.chapters.len() == 2
+        assert doc.chapters[0] == chapters[0]
+        // Untitled chapters get a generated table of contents entry.
+        assert doc.chapters[1].title == Option.Some("Chapter 2") && doc.chapters[1].blocks == chapters[1].blocks
+    }
+}
+
+test "TXT converts to EPUB and back, attached to a library book" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nalanda")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let lib = Library.open("${dir.path()}/library", "")?
+        let source = "${dir.path()}/Ann Author - Short Story.txt"
+        write_file(source, std.bytes.of_str("Chapter 1\n\nFirst para\nwrapped.\n\nSecond.\n"))?
+        let id = lib.add_book(source)?.id
+        let c = Converters {}
+        assert convert_library_book(lib, c, id, .Epub, .None)? == "Nalanda (built-in)"
+        let epub = lib.format_path(id, .Epub)?
+        assert read_book_info(epub)?.metadata.authors == ["Ann Author"]
+        let back = "${dir.path()}/back.txt"
+        let _ = c.convert(.Epub, .Txt, epub, back, Metadata {})?
+        assert std.sys.Fs.read_text(back)? == "Chapter 1\n\nFirst para wrapped.\n\nSecond.\n"
+        // No temporary file is left in the book's folder.
+        for e in std.sys.Fs.list(lib.book_path(id)?)? { assert !e.name.starts_with(".") }
+
+        let refused = (try convert_library_book(lib, c, id, .Pdf, .None)).err() ?? Error.Cover("")
+        assert refused.message().contains("install calibre")
+        assert c.targets(lib.get(id)?) == [Format.Kepub]
+        let calibre = Converters { ebook_convert: "/bin/false" }
+        assert calibre.supports(.Epub, .Pdf) && !calibre.supports(.Epub, .Cbr)
+        assert (try convert_library_book(lib, calibre, id, .Pdf, .None)).is_err()
+    }
+}

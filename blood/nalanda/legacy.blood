@@ -1,0 +1,128 @@
+namespace nalanda
+
+// Nalanda 0.0.1's own catalog, `nalanda.db`. It is only read, to convert such a library into a calibre library the
+// first time it is opened.
+//
+// The book folders already follow calibre's layout and stay where they are. KEPUB files are renamed from
+// `.kepub.epub` to calibre's `.kepub`, covers become `cover.jpg`, and `nalanda.db` is moved to the backup folder, where
+// calibre's Check Library won't flag it.
+
+struct OldFile { format: Format, name: str, size: u64 }
+
+/// A book as Nalanda 0.0.1 stored it.
+struct OldBook { book: Book, dir: str, cover: str, files: Vec<OldFile> = [] }
+
+struct Rename { from: str, to: str }
+
+/// Converts the Nalanda 0.0.1 library in `root` into a calibre library and moves the old catalog into `backup_dir` (or
+/// keeps it in `root` as `nalanda.db.converted` when there is none).
+fn convert_old_library(root: str, backup_dir: str) needs { Machine } fails { Error } {
+    let old_path = "$root/$OLD_CATALOG"
+    let books = read_old_books(old_path)?
+    // Covers first: writing cover.jpg next to the old cover changes nothing the old catalog depends on.
+    for old in mut books { old.book.has_cover = !old.cover.is_empty() && ensure_jpeg_cover("$root/${old.dir}", old.cover) }
+
+    // Build the catalog under a temporary name, so a failure leaves the library as it was.
+    let building = "$root/$CATALOG.converting"
+    discard_file(building)
+    let renames: Vec<Rename> = []
+    {
+        errdefer discard_file(building)
+        create_catalog(building)?
+        write_catalog(building, root, "") { mut db => insert_old_books(mut db, books)? }?
+    }
+    for old in books {
+        for f in old.files {
+            let stored = "${stored_name(f)}.${f.format.key()}"
+            if stored != f.name { renames.push(Rename { from: "$root/${old.dir}/${f.name}", to: "$root/${old.dir}/$stored" }) }
+        }
+    }
+    for r in renames {
+        // A converting run that was interrupted may have renamed it already.
+        if is_file(r.from) || !is_file(r.to) { rename_file(r.from, r.to)? }
+    }
+    rename_file(building, "$root/$CATALOG")?
+    let kept = "$old_path.converted"
+    if !backup_dir.is_empty() {
+        make_dirs(backup_dir)?
+        kept = "$backup_dir/${library_uuid("$root/$CATALOG")?}.nalanda-0.0.1.db"
+    }
+    move_file(old_path, kept)?
+    for old in books { if !old.cover.is_empty() && old.cover != "cover.jpg" { discard_file("$root/${old.dir}/${old.cover}") } }
+}
+
+/// The file's name without its extension, as calibre records it.
+priv fn stored_name(f: OldFile) -> str {
+    let ext = ".${f.format.extension()}"
+    if f.name.ends_with(ext) { f.name[..(f.name.len() - ext.len())].clone() } else { f.name.clone() }
+}
+
+priv fn library_uuid(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(path, false)?
+    defer bsqlite.Database.close(move db)
+    query_text(mut db, "SELECT uuid FROM library_id", [])? ?? "library"
+}
+
+priv fn insert_old_books(mut db: bsqlite.Database, books: Vec<OldBook>) needs { Machine } fails { Error } {
+    for old in books {
+        insert_existing_book(mut db, old.book, old.dir, new_uuid()?)?
+        for f in old.files { let _ = record_format(mut db, old.book.id, f.format, stored_name(f), f.size)? }
+        exec_with(
+            mut db, "UPDATE books SET timestamp = ?1, last_modified = ?2 WHERE id = ?3",
+            [txt(calibre_timestamp(old.book.added)), txt(calibre_timestamp(old.book.modified)), int(old.book.id)],
+        )?
+    }
+}
+
+/// Renames, or copies and deletes when `to` is on another file system.
+priv fn move_file(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    if (try rename_file(from, to)).is_ok() { return }
+    copy_file(from, to)?
+    discard_file(from)
+}
+
+/// Makes sure the book folder has a JPEG `cover.jpg`; returns whether it does.
+priv fn ensure_jpeg_cover(dir: str, cover: str) -> bool needs { std.sys.Fs } {
+    let .Ok(data) = (try read_file("$dir/$cover")) else { return false }
+    let .Ok(jpeg) = (try cover_jpeg(data)) else { return false }
+    (cover == "cover.jpg" && jpeg == data) || (try write_file("$dir/cover.jpg", jpeg)).is_ok()
+}
+
+priv fn json_list(s: str) -> Vec<str> { std.json.decode<Vec<str>>(s) ?? [] }
+
+priv fn read_old_books(path: str) -> Vec<OldBook> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_catalog(path, true)?
+    defer bsqlite.Database.close(move db)
+    // 0.0.1 used WAL mode. Leaving it folds a leftover -wal file back in and removes -wal and -shm, so the catalog is
+    // a single file that can be moved.
+    exec(mut db, "PRAGMA journal_mode = DELETE")?
+    let rows = query_with(mut db, "SELECT id, title, authors, series, series_index, publisher, language, published, description, tags, identifiers, path, cover, added_at, modified_at FROM books ORDER BY id", [])?
+    let books: Vec<OldBook> = []
+    for i in 0..rows.len() {
+        let m = Metadata {
+            title: cell_str(rows, i, 1) ?? "", authors: json_list(cell_str(rows, i, 2) ?? "")
+            series: cell_str(rows, i, 3), series_index: cell_f64(rows, i, 4), publisher: cell_str(rows, i, 5)
+            language: cell_str(rows, i, 6), published: cell_str(rows, i, 7), description: cell_str(rows, i, 8)
+            tags: json_list(cell_str(rows, i, 9) ?? "")
+        }
+        let identifiers: Map<str, str> = std.json.decode<Map<str, str>>(cell_str(rows, i, 10) ?? "") ?? Map.new()
+        identifiers.for_each { k, v => m.add_identifier(k, v) }
+        books.push(OldBook {
+            book: Book {
+                id: cell_i64(rows, i, 0), metadata: m
+                added: parse_timestamp(cell_str(rows, i, 13) ?? "") ?? std.time.Timestamp { ns: 0 }
+                modified: parse_timestamp(cell_str(rows, i, 14) ?? "") ?? std.time.Timestamp { ns: 0 }
+            }
+            dir: cell_str(rows, i, 11) ?? "", cover: cell_str(rows, i, 12) ?? ""
+        })
+    }
+    for old in mut books {
+        let files = query_with(mut db, "SELECT format, file_name, size FROM formats WHERE book_id = ?1 ORDER BY format", [int(old.book.id)])?
+        for i in 0..files.len() {
+            if Format.parse(cell_str(files, i, 0) ?? "") is .Some(format) {
+                old.files.push(OldFile { format, name: cell_str(files, i, 1) ?? "", size: std.num.max(cell_i64(files, i, 2), 0).to_u64() })
+            }
+        }
+    }
+    books
+}
