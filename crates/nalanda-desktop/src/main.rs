@@ -77,6 +77,11 @@ fn main() -> anyhow::Result<()> {
         ..AppSpec::new("Nalanda", (1280.0, 820.0), app::App::placeholder, view::view)
     };
     rune::App::new(spec)
+        // Centre the macOS window buttons in the toolbar, which is drawn under them.
+        .chrome(rune::Chrome {
+            traffic_lights: Some((16.0, 15.0)),
+            ..rune::Chrome::DEFAULT
+        })
         .init(move || {
             let (library, books) = match loading.join().expect("library thread panicked") {
                 Ok(loaded) => loaded,

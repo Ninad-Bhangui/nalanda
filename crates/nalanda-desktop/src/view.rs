@@ -50,18 +50,20 @@ fn library_kit(dark: bool) -> Kit {
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = library_kit(s.dark(cx.system_dark()));
     let scale = cx.env().scale;
+    // The macOS window buttons are drawn over the start of the toolbar; 0 elsewhere and in full screen.
+    let buttons = cx.titlebar_inset();
     let mut layer = Vec::new();
     let body = match &s.view {
         View::Reader(_) => col()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(reader_view(s, &k)),
+            .child(reader_view(s, &k, buttons)),
         View::Device(mount) => col()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(toolbar(s, &k))
+            .child(toolbar(s, &k, buttons))
             .child(
                 row()
                     .w_full()
@@ -78,7 +80,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(toolbar(s, &k))
+                .child(toolbar(s, &k, buttons))
                 .child(
                     row()
                         .w_full()
@@ -155,12 +157,12 @@ const READER_THEMES: &[(ReaderTheme, &str)] = &[
     (ReaderTheme::Dark, "Dark"),
 ];
 
-fn toolbar(s: &App, k: &Kit) -> El {
+fn toolbar(s: &App, k: &Kit, buttons: f32) -> El {
     let search = TextInput::new(&s.search)
         .placeholder("Search title, author, series, tags…")
         .label("Search")
         .clear_button()
-        .width(Some(320.0))
+        .width(Some(320.0 - buttons))
         .on_edit(|s: &mut App| &mut s.search)
         .on_change(|s: &mut App, _: &mut Tx| s.reload())
         .build(k);
@@ -197,6 +199,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .px(12.0)
+        .pl(buttons + 12.0)
         .py(8.0)
         .center_y()
         .fill(k.c.layer_01)
@@ -930,7 +933,7 @@ fn change_font(s: &mut App, delta: f32) {
     s.update_settings(|st| st.reader_font_size = (st.reader_font_size + delta).clamp(12.0, 32.0));
 }
 
-fn reader_view(s: &App, k: &Kit) -> El {
+fn reader_view(s: &App, k: &Kit, buttons: f32) -> El {
     let View::Reader(reader) = &s.view else {
         return el();
     };
@@ -970,6 +973,7 @@ fn reader_view(s: &App, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .px(12.0)
+        .pl(buttons + 12.0)
         .py(8.0)
         .center_y()
         .fill(k.c.layer_01)

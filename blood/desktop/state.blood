@@ -5,6 +5,8 @@ namespace nalanda_desktop
 const SIDEBAR_W: f32 = 220.0
 const DETAILS_W: f32 = 340.0
 const TOOLBAR_H: f32 = 48.0
+/// What `std.os.target_os()` returns on macOS.
+const OS_MACOS: u8 = 1
 const STATUS_H: f32 = 26.0
 const SHELF_H: f32 = 52.0
 const CARD_W: f32 = 152.0

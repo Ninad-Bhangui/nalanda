@@ -39,9 +39,13 @@ const READER_THEMES: [nalanda.ReaderTheme; 4] = [
     nalanda.ReaderTheme.App, nalanda.ReaderTheme.Light, nalanda.ReaderTheme.Sepia, nalanda.ReaderTheme.Dark,
 ]
 
+/// The width macOS's window buttons take at the start of a bar, which is drawn under them. `ui` doesn't tell when the
+/// window is in full screen, so the space stays there too.
+fn window_buttons_w() -> f32 { if std.os.target_os() == OS_MACOS { 68.0 } else { 0.0 } }
+
 /// A bar across the window with a rule below it.
 fn bar(mut v: ui.View<Msg>, key: str, p: Palette, body: |mut ui.View<Msg>| -> ()) {
-    let style = v.style(ui.Style { bg: .Some(p.bar), pad: ui.Insets.xy(12.0, 0.0) })
+    let style = v.style(ui.Style { bg: .Some(p.bar), pad: ui.Insets { left: 12.0 + window_buttons_w(), top: 0.0, right: 12.0, bottom: 0.0 } })
     v.row(key, ui.Box { style, h: .Fixed(TOOLBAR_H - 1.0), gap: 8.0, align: .Center }) { mut v => body(mut v) }
     rule_h(mut v, "$key-rule", p)
 }
@@ -55,7 +59,7 @@ fn label(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
 fn toolbar(s: App, mut v: ui.View<Msg>, p: Palette) {
     bar(mut v, "toolbar", p) { mut v =>
         push_button(mut v, "add", "Add books…", .Strong, s.busy.is_none(), p, .AskAdd)
-        text_input(mut v, "search", "Search", s.search, "Search title, author, series, tags…", .Fixed(320.0), p) { move text => .Search(text) }
+        text_input(mut v, "search", "Search", s.search, "Search title, author, series, tags…", .Fixed(320.0 - window_buttons_w()), p) { move text => .Search(text) }
         label(mut v, "sort-label", "Sort", p.muted)
         let sort = match s.sort { .RecentlyAdded => 0u64, .Title => 1, .Author => 2 }
         ui.kit.segments(mut v, "sort", ["Recent", "Title", "Author"], sort, 186.0, p.kit()) { i => .Sort(SORTS[i]) }
